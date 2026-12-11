@@ -1,0 +1,541 @@
+<#
+.SYNOPSIS
+    RemoteWinPatcher - window to patch Windows Server 2019 / 2022 / 2025 with the right patch per OS.
+
+.DESCRIPTION
+    Put this folder on a file share that all admins can reach, and start it with Start-PatchTool.cmd.
+    Everyone who opens the tool sees the same server list and live status (read from <Root>\Status).
+    Patch runs are background processes on the PC of the person who started them; they keep running
+    if the window is closed. A lock file per server makes sure only one person patches a server at a time.
+
+.PARAMETER Root
+    Data folder with Status, Logs, Patches and config.json. Default: the folder this script is in.
+#>
+[CmdletBinding()]
+param([string]$Root)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+
+# Folder this script is in. $PSScriptRoot can be empty depending on how the script is started
+# (PowerShell ISE, pasted into a console, ...), so fall back to other ways of finding it.
+$toolDir = $PSScriptRoot
+if (-not $toolDir -and $MyInvocation.MyCommand.Path) { $toolDir = Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $toolDir -and $psISE -and $psISE.CurrentFile.FullPath) { $toolDir = Split-Path -Parent $psISE.CurrentFile.FullPath }
+if (-not $toolDir) { $toolDir = (Get-Location).ProviderPath }
+if (-not $Root) { $Root = $toolDir }
+
+try {
+    if (-not (Test-Path -LiteralPath (Join-Path $toolDir 'PatchCommon.ps1'))) {
+        throw "PatchCommon.ps1 not found in '$toolDir'. Keep all files of the tool together in one folder and start it with Start-PatchTool.cmd."
+    }
+    . (Join-Path $toolDir 'PatchCommon.ps1')
+    $Root = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
+    Initialize-ToolFolders $Root
+    $cfg = Get-ToolConfig $Root
+} catch {
+    [System.Windows.MessageBox]::Show("Could not start the RemoteWinPatcher:`n`n$($_.Exception.Message)", 'RemoteWinPatcher', 'OK', 'Error') | Out-Null
+    exit 1
+}
+
+$me = Get-UserTag
+$workerScript = Join-Path $toolDir 'PatchWorker.ps1'
+
+[xml]$xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="RemoteWinPatcher" Height="780" Width="1320" MinHeight="500" MinWidth="950"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13" Background="#F4F5F7">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Padding" Value="12,5"/>
+      <Setter Property="Margin" Value="0,0,6,6"/>
+      <Setter Property="MinWidth" Value="80"/>
+    </Style>
+  </Window.Resources>
+  <DockPanel Margin="12">
+    <Grid DockPanel.Dock="Top" Margin="0,0,0,10">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock Text="RemoteWinPatcher" FontSize="20" FontWeight="SemiBold"/>
+        <TextBlock x:Name="lblRoot" Foreground="#666666"/>
+      </StackPanel>
+      <TextBlock x:Name="lblUser" Grid.Column="1" VerticalAlignment="Center" Foreground="#666666"/>
+    </Grid>
+
+    <Grid DockPanel.Dock="Top" Margin="0,0,0,4">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBlock Text="Add servers:" VerticalAlignment="Center" Margin="0,0,8,6"/>
+      <TextBox x:Name="txtAdd" Grid.Column="1" Padding="4" Margin="0,0,6,6" VerticalContentAlignment="Center"
+               ToolTip="One or more server names, separated by comma or space. Press Enter to add. The OS is detected right away."/>
+      <Button x:Name="btnAdd" Grid.Column="2" Content="Add"/>
+      <Button x:Name="btnImport" Grid.Column="3" Content="Import list..." Margin="0,0,0,6"/>
+    </Grid>
+
+    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+      <Button x:Name="btnPatch" Content="Patch selected" FontWeight="SemiBold"/>
+      <TextBlock Text="Reboot:" VerticalAlignment="Center" Margin="6,0,4,6"/>
+      <ComboBox x:Name="cmbReboot" Width="105" Margin="0,0,10,6" VerticalContentAlignment="Center">
+        <ComboBoxItem Content="Always"/>
+        <ComboBoxItem Content="IfRequired"/>
+        <ComboBoxItem Content="Never"/>
+      </ComboBox>
+      <TextBlock Text="Max at once:" VerticalAlignment="Center" Margin="0,0,4,6"/>
+      <TextBox x:Name="txtMax" Width="40" Margin="0,0,16,6" VerticalContentAlignment="Center" HorizontalContentAlignment="Center"/>
+      <Button x:Name="btnDetect" Content="Detect OS"/>
+      <Button x:Name="btnWinRM" Content="Enable WinRM"/>
+      <Button x:Name="btnCancel" Content="Cancel queued"/>
+      <Button x:Name="btnUnlock" Content="Release stuck server"/>
+      <Button x:Name="btnRemove" Content="Remove"/>
+      <Button x:Name="btnOpenPatches" Content="Open patch folder"/>
+    </WrapPanel>
+
+    <StatusBar DockPanel.Dock="Bottom" Background="Transparent" Margin="0,6,0,0">
+      <TextBlock x:Name="txtStatusBar"/>
+    </StatusBar>
+
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="2*"/>
+        <RowDefinition Height="8"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+      <DataGrid x:Name="grid" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Extended"
+                CanUserAddRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                HorizontalGridLinesBrush="#E5E5E5" Background="White" BorderBrush="#D0D0D0" RowHeight="26">
+        <DataGrid.RowStyle>
+          <Style TargetType="DataGridRow">
+            <Style.Triggers>
+              <DataTrigger Binding="{Binding State}" Value="Running"><Setter Property="Background" Value="#FFF4CE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Rebooting"><Setter Property="Background" Value="#FFE7B8"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Detecting"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Enabling"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NoWinRM"><Setter Property="Background" Value="#FDDDBF"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#E8D9F2"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#E6F0FF"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Done"><Setter Property="Background" Value="#E3F4E5"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Failed"><Setter Property="Background" Value="#FBE0DE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Stale"><Setter Property="Background" Value="#F6C9C4"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NotSupported"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Cancelled"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Released"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
+            </Style.Triggers>
+          </Style>
+        </DataGrid.RowStyle>
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Server" Binding="{Binding Server}" Width="130" FontWeight="SemiBold"/>
+          <DataGridTextColumn Header="OS" Binding="{Binding OS}" Width="155"/>
+          <DataGridTextColumn Header="Version" Binding="{Binding Version}" Width="95"/>
+          <DataGridTextColumn Header="State" Binding="{Binding State}" Width="90"/>
+          <DataGridTextColumn Header="Current step" Binding="{Binding Step}" Width="2*">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding Step}"/></Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="Last result" Binding="{Binding LastResult}" Width="2*">
+            <DataGridTextColumn.ElementStyle>
+              <Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding LastResult}"/></Style>
+            </DataGridTextColumn.ElementStyle>
+          </DataGridTextColumn>
+          <DataGridTextColumn Header="By" Binding="{Binding Owner}" Width="90"/>
+          <DataGridTextColumn Header="Updated" Binding="{Binding Updated}" Width="95"/>
+        </DataGrid.Columns>
+      </DataGrid>
+      <GridSplitter Grid.Row="1" Height="8" HorizontalAlignment="Stretch" Background="Transparent"/>
+      <Grid Grid.Row="2">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="3*"/>
+          <ColumnDefinition Width="10"/>
+          <ColumnDefinition Width="2*"/>
+        </Grid.ColumnDefinitions>
+        <DockPanel>
+          <TextBlock x:Name="lblLog" DockPanel.Dock="Top" Text="Log (select one server)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+          <TextBox x:Name="txtLog" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Background="White"
+                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
+        </DockPanel>
+        <DockPanel Grid.Column="2">
+          <TextBlock DockPanel.Dock="Top" Text="Patch library (installed in name order)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+          <TextBox x:Name="txtLibrary" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Background="White"
+                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
+        </DockPanel>
+      </Grid>
+    </Grid>
+  </DockPanel>
+</Window>
+'@
+
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$ui = @{}
+foreach ($n in 'lblRoot', 'lblUser', 'txtAdd', 'btnAdd', 'btnImport', 'btnPatch', 'cmbReboot', 'txtMax', 'btnDetect', 'btnWinRM',
+               'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary') {
+    $ui[$n] = $window.FindName($n)
+}
+
+# ---- Data behind the grid --------------------------------------------------------------------------
+$table = New-Object System.Data.DataTable 'Servers'
+foreach ($c in 'Server', 'OS', 'Version', 'State', 'Step', 'LastResult', 'Owner', 'Updated') { [void]$table.Columns.Add($c, [string]) }
+$table.PrimaryKey = @($table.Columns['Server'])
+$table.DefaultView.Sort = 'Server ASC'
+$ui.grid.ItemsSource = $table.DefaultView
+
+$script:Queue = New-Object System.Collections.ArrayList     # items: Server, Mode (Patch/Detect), Reboot
+$script:Workers = @{}                                      # server -> @{ Process; Mode }
+$script:StatusCache = @{}
+$script:LastQueueHeartbeat = Get-Date
+$script:LibraryRefreshed = [datetime]::MinValue
+$script:LogShown = @{ Server = ''; Length = -1 }
+
+# ---- Helpers ---------------------------------------------------------------------------------------
+function Show-Message([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
+    [System.Windows.MessageBox]::Show($window, $Text, 'RemoteWinPatcher', $Buttons, $Icon)
+}
+
+function Invoke-Safe([scriptblock]$Action) {
+    try { & $Action } catch { Show-Message "Something went wrong:`n`n$($_.Exception.Message)" 'OK' 'Error' | Out-Null }
+}
+
+function Get-SelectedServers { @($ui.grid.SelectedItems | ForEach-Object { [string]$_.Row['Server'] }) }
+
+function Get-Now { (Get-Date).ToString('s') }
+
+function Test-Stale($s) {
+    if (-not $s -or $s.State -notin $ActiveStates) { return $false }
+    if (-not $s.Heartbeat) { return $true }
+    ((Get-Date) - [datetime]$s.Heartbeat).TotalMinutes -gt $cfg.StaleMinutes
+}
+
+function Test-MineBusy([string]$Server) {
+    $script:Workers.ContainsKey($Server) -or @($script:Queue | Where-Object { $_.Server -eq $Server }).Count -gt 0
+}
+
+function Format-Time([string]$Value) {
+    if (-not $Value) { return '' }
+    $t = [datetime]$Value
+    if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm:ss') } else { $t.ToString('dd-MM HH:mm') }
+}
+
+function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequired') {
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                 '-File', "`"$workerScript`"", '-Root', "`"$Root`"", '-Server', $Server, '-Mode', $Mode, '-Reboot', $Reboot)
+    if ($Mode -eq 'Patch') { $argList += '-LockTaken' }
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
+    $null = $p.Handle        # keeps the exit code readable after the process ends
+    $script:Workers[$Server] = @{ Process = $p; Mode = $Mode }
+}
+
+# ---- Queue: start background workers while there are free slots ------------------------------------
+function Invoke-QueueStep {
+    # Workers that ended
+    foreach ($srv in @($script:Workers.Keys)) {
+        $w = $script:Workers[$srv]
+        if (-not $w.Process.HasExited) { continue }
+        $script:Workers.Remove($srv)
+        $s = Read-ServerStatus $Root $srv
+        if ($s -and $s.State -in $ActiveStates -and $s.Owner -eq $me) {
+            # The worker died without writing its final state
+            Update-ServerStatus $Root $srv @{ State = 'Failed'; Step = "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))"; LastResult = 'FAILED: worker stopped' }
+            Write-PatchLog $Root $srv "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))" 'ERROR'
+            if ($w.Mode -eq 'Patch') { Remove-ServerLock $Root $srv }
+        }
+    }
+
+    $max = 0
+    if (-not [int]::TryParse($ui.txtMax.Text, [ref]$max) -or $max -lt 1) { $max = 1 }
+    foreach ($item in @($script:Queue)) {
+        $limit = if ($item.Mode -eq 'Patch') { $max } else { [int]$cfg.DetectParallel }
+        # Patch runs share one limit; checks (Detect / EnableWinRM) share another
+        $busy = @($script:Workers.Values | Where-Object { ($_.Mode -eq 'Patch') -eq ($item.Mode -eq 'Patch') }).Count
+        if ($busy -ge $limit) { continue }
+        $script:Queue.Remove($item)
+        if ($item.Mode -eq 'Patch') {
+            Update-ServerStatus $Root $item.Server @{ State = 'Running'; Step = 'Starting'; Owner = $me; Heartbeat = (Get-Now) }
+        }
+        Start-Worker $item.Server $item.Mode $item.Reboot
+    }
+
+    # Keep queued servers "alive" so others don't see them as stale
+    if (((Get-Date) - $script:LastQueueHeartbeat).TotalSeconds -ge 60) {
+        foreach ($item in @($script:Queue)) { Update-ServerStatus $Root $item.Server @{ Heartbeat = (Get-Now) } }
+        $script:LastQueueHeartbeat = Get-Date
+    }
+}
+
+# ---- Refresh the grid from the shared status files --------------------------------------------------
+function Update-Grid {
+    $seen = @{}
+    $counts = @{}
+    foreach ($s in @(Get-AllServerStatus $Root)) {
+        $srv = [string]$s.Server
+        $seen[$srv] = $true
+        $script:StatusCache[$srv] = $s
+        $state = if (Test-Stale $s) { 'Stale' } else { [string]$s.State }
+        $counts[$state] = 1 + [int]$counts[$state]
+        $owner = if ($s.Owner) { (([string]$s.Owner) -split '@')[0] -replace '^.*\\', '' } else { '' }
+        $values = @{ OS = $s.OS; Version = $s.Version; State = $state; Step = $s.Step; LastResult = $s.LastResult
+                     Owner = $owner; Updated = (Format-Time $s.LastUpdate) }
+        $row = $table.Rows.Find($srv)
+        if (-not $row) {
+            $row = $table.NewRow(); $row['Server'] = $srv
+            foreach ($k in $values.Keys) { $row[$k] = [string]$values[$k] }
+            $table.Rows.Add($row)
+        } else {
+            foreach ($k in $values.Keys) { $v = [string]$values[$k]; if ([string]$row[$k] -ne $v) { $row[$k] = $v } }
+        }
+    }
+    foreach ($row in @($table.Rows)) { if (-not $seen.ContainsKey([string]$row['Server'])) { $row.Delete() } }
+    $table.AcceptChanges()
+
+    $parts = @("$($seen.Count) servers")
+    foreach ($k in 'Running', 'Rebooting', 'Queued', 'Done', 'Failed', 'Stale', 'NoWinRM', 'Unreachable') { if ($counts[$k]) { $parts += "$k`: $($counts[$k])" } }
+    $myPatch = @($script:Workers.Values | Where-Object { $_.Mode -eq 'Patch' }).Count
+    $myQueue = @($script:Queue | Where-Object { $_.Mode -eq 'Patch' }).Count
+    $parts += "Yours: $myPatch running, $myQueue waiting"
+    $ui.txtStatusBar.Text = ($parts -join '   |   ') + "   |   refreshed $(Get-Date -Format HH:mm:ss)"
+}
+
+function Update-LogPanel([switch]$Force) {
+    $sel = @(Get-SelectedServers)
+    if ($sel.Count -ne 1) {
+        if ($script:LogShown.Server -or $Force) {
+            $ui.txtLog.Text = ''; $ui.lblLog.Text = 'Log (select one server)'
+            $script:LogShown = @{ Server = ''; Length = -1 }
+        }
+        return
+    }
+    $srv = $sel[0]
+    $file = Get-LogFile $Root $srv
+    $len = if (Test-Path -LiteralPath $file) { (Get-Item -LiteralPath $file).Length } else { 0 }
+    if (-not $Force -and $script:LogShown.Server -eq $srv -and $script:LogShown.Length -eq $len) { return }
+    $text = '(no log yet)'
+    if ($len) { try { $text = (Get-Content -LiteralPath $file -Tail 300) -join "`r`n" } catch { return } }
+    $ui.txtLog.Text = $text
+    $ui.txtLog.ScrollToEnd()
+    $ui.lblLog.Text = "Log - $srv"
+    $script:LogShown = @{ Server = $srv; Length = $len }
+}
+
+function Update-Library {
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($build in $OsMap.Keys) {
+        $os = $OsMap[$build]
+        $files = @(Get-PatchSet $Root $os.Folder)
+        [void]$sb.AppendLine(('{0}   (Patches\{1})' -f $os.Name, $os.Folder))
+        if (-not $files.Count) { [void]$sb.AppendLine('   - no patches -') }
+        $i = 0
+        foreach ($f in $files) { $i++; [void]$sb.AppendLine(('   {0}. {1}  ({2:N0} MB)' -f $i, $f.Name, ($f.Length / 1MB))) }
+        [void]$sb.AppendLine()
+    }
+    $ui.txtLibrary.Text = $sb.ToString().TrimEnd()
+    $script:LibraryRefreshed = Get-Date
+}
+
+# ---- Actions ---------------------------------------------------------------------------------------
+function Add-Servers([string[]]$Text) {
+    $names = @($Text | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $_ -split '[,;\s]+' } |
+               ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $names.Count) { return }
+    $bad = @(); $exists = @(); $added = @()
+    foreach ($n in $names) {
+        if ($n -notmatch '^[A-Z0-9][A-Z0-9.\-_]*$') { $bad += $n; continue }
+        if (Test-Path -LiteralPath (Get-StatusFile $Root $n)) { $exists += $n; continue }
+        Write-ServerStatus $Root (New-ServerStatus $n)
+        Write-PatchLog $Root $n "Server added by $me"
+        $added += $n
+    }
+    foreach ($n in $added) { Request-Detect $n | Out-Null }   # find out the OS right away
+    Update-Grid
+    $msg = @()
+    if ($exists) { $msg += "Already in the list: $($exists -join ', ')" }
+    if ($bad) { $msg += "Not a valid server name: $($bad -join ', ')" }
+    if ($msg) { Show-Message ($msg -join "`n") 'OK' 'Warning' | Out-Null }
+}
+
+# Queues a background check: Detect (WinRM check + OS) or EnableWinRM. Returns a reason when skipped.
+function Request-Detect([string]$Server, [string]$Mode = 'Detect') {
+    if (Test-MineBusy $Server) { return "$Server (already busy in your tool)" }
+    if (Test-ServerLock $Root $Server) { return "$Server (being patched by $(Get-LockOwner $Root $Server))" }
+    if ($Mode -eq 'EnableWinRM') { $state = 'Enabling'; $step = 'Waiting to enable WinRM' }
+    else { $state = 'Detecting'; $step = 'Waiting for WinRM check and OS detection' }
+    Update-ServerStatus $Root $Server @{ State = $state; Step = $step; Owner = $me; Heartbeat = (Get-Now) }
+    [void]$script:Queue.Add([pscustomobject]@{ Server = $Server; Mode = $Mode; Reboot = 'Never' })
+    $null
+}
+
+$ui.btnWinRM.Add_Click({ Invoke-Safe {
+    $sel = Get-SelectedServers
+    if (-not $sel) { Show-Message 'Select the servers to enable WinRM on.' | Out-Null; return }
+    $answer = Show-Message ("Enable WinRM on {0} server(s)?`n`n{1}`n`nThis runs Enable-PSRemoting on each server, through WMI (DCOM) or, if that is blocked, through a temporary service (SMB). Servers where WinRM already works are only checked." -f $sel.Count, ($sel -join ', ')) 'YesNo' 'Question'
+    if ([string]$answer -ne 'Yes') { return }
+    $skipped = @($sel | ForEach-Object { Request-Detect $_ 'EnableWinRM' } | Where-Object { $_ })
+    Invoke-QueueStep; Update-Grid
+    if ($skipped) { Show-Message ("Skipped:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
+} })
+
+$ui.btnAdd.Add_Click({ Invoke-Safe { Add-Servers @($ui.txtAdd.Text); $ui.txtAdd.Text = '' } })
+$ui.txtAdd.Add_KeyDown({ if ($_.Key -eq 'Return') { Invoke-Safe { Add-Servers @($ui.txtAdd.Text); $ui.txtAdd.Text = '' } } })
+
+$ui.btnImport.Add_Click({ Invoke-Safe {
+    $dlg = New-Object Microsoft.Win32.OpenFileDialog
+    $dlg.Title = 'Import server list (one name per line, or comma separated)'
+    $dlg.Filter = 'Text or CSV files|*.txt;*.csv|All files|*.*'
+    if ($dlg.ShowDialog($window)) { Add-Servers @(Get-Content -LiteralPath $dlg.FileName) }
+} })
+
+$ui.btnDetect.Add_Click({ Invoke-Safe {
+    $sel = Get-SelectedServers
+    if (-not $sel) { Show-Message 'Select one or more servers first.' | Out-Null; return }
+    $skipped = @($sel | ForEach-Object { Request-Detect $_ } | Where-Object { $_ })
+    Invoke-QueueStep; Update-Grid
+    if ($skipped) { Show-Message ("Not detected:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
+} })
+
+$ui.btnPatch.Add_Click({ Invoke-Safe {
+    $sel = Get-SelectedServers
+    if (-not $sel) { Show-Message 'Select one or more servers first.' | Out-Null; return }
+    $reboot = [string]$ui.cmbReboot.Text
+
+    # Summary per OS so you can check the right patches will go to the right servers
+    $lines = foreach ($srv in $sel) {
+        $s = $script:StatusCache[$srv]
+        $folder = if ($s) { [string]$s.PatchFolder } else { '' }
+        $files = @(Get-PatchSet $Root $folder)
+        $what = if (-not $folder) { 'OS not detected yet: detected first, then patched' }
+                elseif (-not $files.Count) { "NO PATCHES in Patches\$folder" }
+                else { ($files.Name -join ', ') }
+        "  $srv  ->  $what"
+    }
+    $answer = Show-Message ("Patch {0} server(s)? Reboot: {1}`n`n{2}" -f $sel.Count, $reboot, ($lines -join "`n")) 'YesNo' 'Question'
+    if ([string]$answer -ne 'Yes') { return }
+
+    $skipped = @()
+    foreach ($srv in $sel) {
+        $s = $script:StatusCache[$srv]
+        if (Test-MineBusy $srv) { $skipped += "$srv (already busy in your tool)"; continue }
+        if ($s -and $s.State -eq 'NotSupported') { $skipped += "$srv (OS not supported)"; continue }
+        if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step))"; continue }
+        if (-not (New-ServerLock $Root $srv)) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
+        Update-ServerStatus $Root $srv @{ State = 'Queued'; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
+        Write-PatchLog $Root $srv "Queued for patching by $me (reboot: $reboot)"
+        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot })
+    }
+    Invoke-QueueStep; Update-Grid
+    if ($skipped) { Show-Message ("Not queued:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
+} })
+
+function Stop-QueuedItems([string[]]$Servers) {
+    $n = 0
+    foreach ($item in @($script:Queue)) {
+        if ($Servers -and $item.Server -notin $Servers) { continue }
+        $script:Queue.Remove($item)
+        if ($item.Mode -eq 'Patch') { Remove-ServerLock $Root $item.Server }
+        Update-ServerStatus $Root $item.Server @{ State = 'Cancelled'; Step = "Cancelled by $env:USERNAME before it started" }
+        Write-PatchLog $Root $item.Server "$($item.Mode) cancelled before it started"
+        $n++
+    }
+    $n
+}
+
+$ui.btnCancel.Add_Click({ Invoke-Safe {
+    $sel = Get-SelectedServers
+    if (-not $sel) { Show-Message 'Select the queued servers to cancel.' | Out-Null; return }
+    $n = Stop-QueuedItems $sel
+    Update-Grid
+    if (-not $n) { Show-Message 'None of the selected servers is waiting in your queue. A patch run that has already started cannot be cancelled safely.' | Out-Null }
+} })
+
+$ui.btnUnlock.Add_Click({ Invoke-Safe {
+    $sel = Get-SelectedServers
+    if (-not $sel) { Show-Message 'Select the stuck server(s) first.' | Out-Null; return }
+    $targets = @(); $skipped = @()
+    foreach ($srv in $sel) {
+        $s = $script:StatusCache[$srv]
+        $locked = Test-ServerLock $Root $srv
+        if (Test-MineBusy $srv) { $skipped += "$srv (running in your own tool)" }
+        elseif ($s -and $s.State -in $ActiveStates -and -not (Test-Stale $s)) { $skipped += "$srv (still active, last sign of life $(Format-Time $s.Heartbeat))" }
+        elseif (-not $locked -and -not (Test-Stale $s)) { $skipped += "$srv (not stuck)" }
+        else { $targets += $srv }
+    }
+    if ($targets) {
+        $answer = Show-Message ("Release these servers so they can be patched again?`n`n{0}`n`nOnly do this when you are sure nobody is still patching them (no sign of life for {1}+ minutes)." -f ($targets -join ', '), $cfg.StaleMinutes) 'YesNo' 'Warning'
+        if ([string]$answer -eq 'Yes') {
+            foreach ($srv in $targets) {
+                Remove-ServerLock $Root $srv
+                Update-ServerStatus $Root $srv @{ State = 'Released'; Step = "Released by $env:USERNAME after it got stuck - check the server" }
+                Write-PatchLog $Root $srv "Stuck server released by $me" 'WARN'
+            }
+        }
+    }
+    Update-Grid
+    if ($skipped) { Show-Message ("Not released:`n" + ($skipped -join "`n")) | Out-Null }
+} })
+
+$ui.btnRemove.Add_Click({ Invoke-Safe {
+    $sel = Get-SelectedServers
+    if (-not $sel) { Show-Message 'Select the servers to remove from the list.' | Out-Null; return }
+    $targets = @($sel | Where-Object { -not (Test-MineBusy $_) -and -not (Test-ServerLock $Root $_) -and ($script:StatusCache[$_].State -notin $ActiveStates) })
+    $busy = @($sel | Where-Object { $_ -notin $targets })
+    if ($targets) {
+        $answer = Show-Message ("Remove from the list?`n`n{0}`n`nTheir log files are kept." -f ($targets -join ', ')) 'YesNo' 'Question'
+        if ([string]$answer -eq 'Yes') {
+            foreach ($srv in $targets) {
+                Remove-Item -LiteralPath (Get-StatusFile $Root $srv) -Force -ErrorAction SilentlyContinue
+                Write-PatchLog $Root $srv "Removed from the list by $me"
+            }
+        }
+    }
+    Update-Grid
+    if ($busy) { Show-Message ("Not removed (busy):`n" + ($busy -join ', ')) | Out-Null }
+} })
+
+$ui.btnOpenPatches.Add_Click({ Invoke-Safe { Start-Process explorer.exe -ArgumentList "`"$(Join-Path $Root 'Patches')`"" } })
+$ui.grid.Add_SelectionChanged({ try { Update-LogPanel -Force } catch { } })
+
+# ---- Timer: every 3 seconds start queued work and refresh what everyone else is doing ---------------
+$timer = New-Object System.Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromSeconds(3)
+$timer.Add_Tick({
+    try {
+        Invoke-QueueStep
+        Update-Grid
+        Update-LogPanel
+        if (((Get-Date) - $script:LibraryRefreshed).TotalSeconds -ge 30) { Update-Library }
+    } catch {
+        $ui.txtStatusBar.Text = "Refresh problem: $($_.Exception.Message)"
+    }
+})
+
+$window.Add_Closing({
+    try {
+        $queued = @($script:Queue | Where-Object { $_.Mode -eq 'Patch' }).Count
+        $running = @($script:Workers.Values | Where-Object { $_.Mode -eq 'Patch' -and -not $_.Process.HasExited }).Count
+        if ($queued) {
+            $answer = Show-Message ("{0} server(s) are still waiting in your queue and will be cancelled.`n{1} patch run(s) already started keep running in the background.`n`nClose anyway?" -f $queued, $running) 'YesNo' 'Warning'
+            if ([string]$answer -ne 'Yes') { $_.Cancel = $true; return }
+        } elseif ($running) {
+            Show-Message "$running patch run(s) keep running in the background. Open the tool again any time to follow them." | Out-Null
+        }
+        Stop-QueuedItems $null | Out-Null
+    } catch { }
+    if ($timer) { $timer.Stop() }
+})
+
+# ---- Start -----------------------------------------------------------------------------------------
+$window.Title = "RemoteWinPatcher $ToolVersion"
+$ui.lblRoot.Text = "Version $ToolVersion   |   Data folder: $Root"
+$ui.lblUser.Text = "Signed in as $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME"
+$ui.cmbReboot.SelectedIndex = [Math]::Max(0, @('Always', 'IfRequired', 'Never').IndexOf([string]$cfg.DefaultReboot))
+$ui.txtMax.Text = [string]$cfg.MaxParallel
+Update-Library
+Update-Grid
+$timer.Start()
+
+if ($env:PATCHTOOL_NOSHOW) { return $window }   # used for testing without showing the window
+[void]$window.ShowDialog()

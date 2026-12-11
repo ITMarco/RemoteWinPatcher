@@ -1,0 +1,10 @@
+# Data the tool creates while it is used - never commit
+config.json
+Status/
+Logs/
+Patches/
+PatchReport_*.csv
+
+# Release builds
+dist/
+*.zip
