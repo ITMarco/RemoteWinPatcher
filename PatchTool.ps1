@@ -96,6 +96,8 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
       <Button x:Name="btnUnlock" Content="Release stuck server"/>
       <Button x:Name="btnRemove" Content="Remove"/>
       <Button x:Name="btnOpenPatches" Content="Open patch folder"/>
+      <Button x:Name="btnExampleParams" Content="Create example params" ToolTip="Puts a new exampleparams.json in every patch folder where it is missing"/>
+      <Button x:Name="btnHelp" Content="Help"/>
     </WrapPanel>
 
     <StatusBar DockPanel.Dock="Bottom" Background="Transparent" Margin="0,6,0,0">
@@ -122,6 +124,8 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
               <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#E8D9F2"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#E6F0FF"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Done"><Setter Property="Background" Value="#E3F4E5"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NotVisible"><Setter Property="Background" Value="#F7E98E"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NeedsReboot"><Setter Property="Background" Value="#CFE8F7"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Failed"><Setter Property="Background" Value="#FBE0DE"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Stale"><Setter Property="Background" Value="#F6C9C4"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="NotSupported"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
@@ -157,7 +161,11 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
           <ColumnDefinition Width="2*"/>
         </Grid.ColumnDefinitions>
         <DockPanel>
-          <TextBlock x:Name="lblLog" DockPanel.Dock="Top" Text="Log (select one server)" FontWeight="SemiBold" Margin="0,0,0,4"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+            <ComboBox x:Name="cmbLogs" DockPanel.Dock="Right" Width="290" IsEnabled="False"
+                      ToolTip="Log files of this server: one per run, newest first"/>
+            <TextBlock x:Name="lblLog" Text="Log (select one server)" FontWeight="SemiBold" VerticalAlignment="Center"/>
+          </DockPanel>
           <TextBox x:Name="txtLog" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Background="White"
                    VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"/>
         </DockPanel>
@@ -175,7 +183,8 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $ui = @{}
 foreach ($n in 'lblRoot', 'lblUser', 'txtAdd', 'btnAdd', 'btnImport', 'btnPatch', 'cmbReboot', 'txtMax', 'btnDetect', 'btnWinRM',
-               'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary') {
+               'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'btnExampleParams', 'btnHelp', 'cmbLogs',
+               'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary') {
     $ui[$n] = $window.FindName($n)
 }
 
@@ -191,7 +200,9 @@ $script:Workers = @{}                                      # server -> @{ Proces
 $script:StatusCache = @{}
 $script:LastQueueHeartbeat = Get-Date
 $script:LibraryRefreshed = [datetime]::MinValue
-$script:LogShown = @{ Server = ''; Length = -1 }
+$script:LogShown = @{ Server = ''; File = ''; Length = -1; Count = -1 }
+$script:LogPicked = $false      # the user picked an older log file in the list
+$script:Updating = $false       # the code is filling the log list (ignore its change events)
 
 # ---- Helpers ---------------------------------------------------------------------------------------
 function Show-Message([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
@@ -222,13 +233,14 @@ function Format-Time([string]$Value) {
     if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm:ss') } else { $t.ToString('dd-MM HH:mm') }
 }
 
-function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequired') {
+function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequired', [string]$LogFile) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
                  '-File', "`"$workerScript`"", '-Root', "`"$Root`"", '-Server', $Server, '-Mode', $Mode, '-Reboot', $Reboot)
     if ($Mode -eq 'Patch') { $argList += '-LockTaken' }
+    if ($LogFile) { $argList += @('-LogFile', "`"$LogFile`"") }
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
     $null = $p.Handle        # keeps the exit code readable after the process ends
-    $script:Workers[$Server] = @{ Process = $p; Mode = $Mode }
+    $script:Workers[$Server] = @{ Process = $p; Mode = $Mode; LogFile = $LogFile }
 }
 
 # ---- Queue: start background workers while there are free slots ------------------------------------
@@ -242,7 +254,7 @@ function Invoke-QueueStep {
         if ($s -and $s.State -in $ActiveStates -and $s.Owner -eq $me) {
             # The worker died without writing its final state
             Update-ServerStatus $Root $srv @{ State = 'Failed'; Step = "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))"; LastResult = 'FAILED: worker stopped' }
-            Write-PatchLog $Root $srv "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))" 'ERROR'
+            Write-PatchLog $Root $srv "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))" 'ERROR' -LogFile $w.LogFile
             if ($w.Mode -eq 'Patch') { Remove-ServerLock $Root $srv }
         }
     }
@@ -258,7 +270,7 @@ function Invoke-QueueStep {
         if ($item.Mode -eq 'Patch') {
             Update-ServerStatus $Root $item.Server @{ State = 'Running'; Step = 'Starting'; Owner = $me; Heartbeat = (Get-Now) }
         }
-        Start-Worker $item.Server $item.Mode $item.Reboot
+        Start-Worker $item.Server $item.Mode $item.Reboot $item.LogFile
     }
 
     # Keep queued servers "alive" so others don't see them as stale
@@ -294,32 +306,56 @@ function Update-Grid {
     $table.AcceptChanges()
 
     $parts = @("$($seen.Count) servers")
-    foreach ($k in 'Running', 'Rebooting', 'Queued', 'Done', 'Failed', 'Stale', 'NoWinRM', 'Unreachable') { if ($counts[$k]) { $parts += "$k`: $($counts[$k])" } }
+    foreach ($k in 'Running', 'Rebooting', 'Queued', 'Done', 'NotVisible', 'NeedsReboot', 'Failed', 'Stale', 'NoWinRM', 'Unreachable') { if ($counts[$k]) { $parts += "$k`: $($counts[$k])" } }
     $myPatch = @($script:Workers.Values | Where-Object { $_.Mode -eq 'Patch' }).Count
     $myQueue = @($script:Queue | Where-Object { $_.Mode -eq 'Patch' }).Count
     $parts += "Yours: $myPatch running, $myQueue waiting"
     $ui.txtStatusBar.Text = ($parts -join '   |   ') + "   |   refreshed $(Get-Date -Format HH:mm:ss)"
 }
 
+# Shows the log of the selected server. The list holds all its log files (one per run, newest first);
+# the newest is shown unless you picked an older one.
 function Update-LogPanel([switch]$Force) {
     $sel = @(Get-SelectedServers)
     if ($sel.Count -ne 1) {
         if ($script:LogShown.Server -or $Force) {
             $ui.txtLog.Text = ''; $ui.lblLog.Text = 'Log (select one server)'
-            $script:LogShown = @{ Server = ''; Length = -1 }
+            $script:Updating = $true; $ui.cmbLogs.ItemsSource = $null; $ui.cmbLogs.IsEnabled = $false; $script:Updating = $false
+            $script:LogShown = @{ Server = ''; File = ''; Length = -1; Count = -1 }
         }
         return
     }
     $srv = $sel[0]
-    $file = Get-LogFile $Root $srv
-    $len = if (Test-Path -LiteralPath $file) { (Get-Item -LiteralPath $file).Length } else { 0 }
-    if (-not $Force -and $script:LogShown.Server -eq $srv -and $script:LogShown.Length -eq $len) { return }
+    $names = @(Get-ServerLogFiles $Root $srv | ForEach-Object { $_.Name })
+    if ($Force -or $script:LogShown.Server -ne $srv -or $script:LogShown.Count -ne $names.Count) {
+        $current = [string]$ui.cmbLogs.SelectedItem
+        $keep = $script:LogPicked -and $script:LogShown.Server -eq $srv -and $current -in $names
+        if (-not $keep) { $script:LogPicked = $false }
+        $script:Updating = $true
+        $ui.cmbLogs.ItemsSource = $names
+        $ui.cmbLogs.SelectedItem = if ($keep) { $current } elseif ($names.Count) { $names[0] } else { $null }
+        $ui.cmbLogs.IsEnabled = $names.Count -gt 0
+        $script:Updating = $false
+        $Force = $true
+    }
+    $name = [string]$ui.cmbLogs.SelectedItem
+    $file = if ($name) { Join-Path $Root "Logs\$name" } else { '' }
+    $len = if ($file -and (Test-Path -LiteralPath $file)) { (Get-Item -LiteralPath $file).Length } else { 0 }
+    if (-not $Force -and $script:LogShown.File -eq $file -and $script:LogShown.Length -eq $len) { return }
     $text = '(no log yet)'
-    if ($len) { try { $text = (Get-Content -LiteralPath $file -Tail 300) -join "`r`n" } catch { return } }
+    if ($len) { try { $text = (Get-Content -LiteralPath $file -Tail 400) -join "`r`n" } catch { return } }
     $ui.txtLog.Text = $text
     $ui.txtLog.ScrollToEnd()
     $ui.lblLog.Text = "Log - $srv"
-    $script:LogShown = @{ Server = $srv; Length = $len }
+    $script:LogShown = @{ Server = $srv; File = $file; Length = $len; Count = $names.Count }
+}
+
+# Switches a patch will get, and where they come from (its .json, or the default for its type)
+function Get-PatchSwitchText($PatchFile) {
+    try {
+        $c = Get-PatchCommand $PatchFile (Join-Path $cfg.RemoteFolder $PatchFile.Name) (Read-PatchParams $PatchFile)
+        "$($c.Switches)   [$($c.Source)]"
+    } catch { "!! $($_.Exception.Message)" }
 }
 
 function Update-Library {
@@ -330,7 +366,11 @@ function Update-Library {
         [void]$sb.AppendLine(('{0}   (Patches\{1})' -f $os.Name, $os.Folder))
         if (-not $files.Count) { [void]$sb.AppendLine('   - no patches -') }
         $i = 0
-        foreach ($f in $files) { $i++; [void]$sb.AppendLine(('   {0}. {1}  ({2:N0} MB)' -f $i, $f.Name, ($f.Length / 1MB))) }
+        foreach ($f in $files) {
+            $i++
+            [void]$sb.AppendLine(('   {0}. {1}  ({2:N0} MB)' -f $i, $f.Name, ($f.Length / 1MB)))
+            [void]$sb.AppendLine('        switches: ' + (Get-PatchSwitchText $f))
+        }
         [void]$sb.AppendLine()
     }
     $ui.txtLibrary.Text = $sb.ToString().TrimEnd()
@@ -402,17 +442,33 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
     if (-not $sel) { Show-Message 'Select one or more servers first.' | Out-Null; return }
     $reboot = [string]$ui.cmbReboot.Text
 
-    # Summary per OS so you can check the right patches will go to the right servers
-    $lines = foreach ($srv in $sel) {
+    # Summary per patch folder: which servers get which patches, with which switches
+    $byFolder = [ordered]@{}
+    foreach ($srv in $sel) {
         $s = $script:StatusCache[$srv]
         $folder = if ($s) { [string]$s.PatchFolder } else { '' }
-        $files = @(Get-PatchSet $Root $folder)
-        $what = if (-not $folder) { 'OS not detected yet: detected first, then patched' }
-                elseif (-not $files.Count) { "NO PATCHES in Patches\$folder" }
-                else { ($files.Name -join ', ') }
-        "  $srv  ->  $what"
+        if (-not $byFolder.Contains($folder)) { $byFolder[$folder] = @() }
+        $byFolder[$folder] += $srv
     }
-    $answer = Show-Message ("Patch {0} server(s)? Reboot: {1}`n`n{2}" -f $sel.Count, $reboot, ($lines -join "`n")) 'YesNo' 'Question'
+    $lines = @()
+    $blocked = $false
+    foreach ($folder in $byFolder.Keys) {
+        if (-not $folder) { $lines += "OS not detected yet (detected first, then patched): $($byFolder[$folder] -join ', ')"; $lines += ''; continue }
+        $osName = ($OsMap.Values | Where-Object { $_.Folder -eq $folder } | Select-Object -First 1).Name
+        $lines += "$osName (Patches\$folder): $($byFolder[$folder] -join ', ')"
+        $files = @(Get-PatchSet $Root $folder)
+        if (-not $files.Count) { $lines += '   NO PATCHES in this folder - these servers will fail' }
+        $i = 0
+        foreach ($f in $files) {
+            $i++
+            $problem = Test-PatchReady $f
+            if ($problem) { $blocked = $true; $lines += "   $i. $($f.Name)   !! $problem" }
+            else { $lines += "   $i. $($f.Name)   $(Get-PatchSwitchText $f)" }
+        }
+        $lines += ''
+    }
+    $note = if ($blocked) { "`n!! A patch has a problem: those servers will stop before installing anything." } else { '' }
+    $answer = Show-Message ("Patch {0} server(s)?   Reboot: {1} (once, after all patches of a server)`n`n{2}{3}" -f $sel.Count, $reboot, ($lines -join "`n").TrimEnd(), $note) 'YesNo' 'Question'
     if ([string]$answer -ne 'Yes') { return }
 
     $skipped = @()
@@ -423,8 +479,9 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
         if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step))"; continue }
         if (-not (New-ServerLock $Root $srv)) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
         Update-ServerStatus $Root $srv @{ State = 'Queued'; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
-        Write-PatchLog $Root $srv "Queued for patching by $me (reboot: $reboot)"
-        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot })
+        $runLog = New-RunLogFile $Root $srv          # this run's own log file; the worker continues in it
+        Write-PatchLog $Root $srv "Queued for patching by $me (reboot: $reboot)" -LogFile $runLog
+        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot; LogFile = $runLog })
     }
     Invoke-QueueStep; Update-Grid
     if ($skipped) { Show-Message ("Not queued:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
@@ -437,7 +494,7 @@ function Stop-QueuedItems([string[]]$Servers) {
         $script:Queue.Remove($item)
         if ($item.Mode -eq 'Patch') { Remove-ServerLock $Root $item.Server }
         Update-ServerStatus $Root $item.Server @{ State = 'Cancelled'; Step = "Cancelled by $env:USERNAME before it started" }
-        Write-PatchLog $Root $item.Server "$($item.Mode) cancelled before it started"
+        Write-PatchLog $Root $item.Server "$($item.Mode) cancelled by $me before it started" -LogFile $item.LogFile
         $n++
     }
     $n
@@ -497,6 +554,103 @@ $ui.btnRemove.Add_Click({ Invoke-Safe {
 
 $ui.btnOpenPatches.Add_Click({ Invoke-Safe { Start-Process explorer.exe -ArgumentList "`"$(Join-Path $Root 'Patches')`"" } })
 $ui.grid.Add_SelectionChanged({ try { Update-LogPanel -Force } catch { } })
+$ui.cmbLogs.Add_SelectionChanged({
+    if ($script:Updating) { return }
+    $script:LogPicked = $ui.cmbLogs.SelectedIndex -gt 0     # newest = follow new runs; older = stay on it
+    try { Update-LogPanel } catch { }
+})
+
+$ui.btnExampleParams.Add_Click({ Invoke-Safe {
+    $created = @(New-ExampleParamsFiles $Root)
+    $existing = @($OsMap.Values | ForEach-Object { "Patches\$($_.Folder)" } | Where-Object { $p = $_; -not ($created | Where-Object { $_ -like "*\$p\*" }) })
+    $msg = if ($created) { "Created $ExampleParamsName in:`n" + (($created | ForEach-Object { '  ' + (Split-Path (Split-Path $_ -Parent) -Leaf) }) -join "`n") } else { 'Nothing created.' }
+    if ($existing) { $msg += "`n`nAlready there (not changed):`n" + (($existing | ForEach-Object { "  $_" }) -join "`n") }
+    $msg += "`n`nTo use it: copy it next to a patch and rename it to the patch's name with .json (agent.exe -> agent.json), then edit the Arguments."
+    Show-Message $msg | Out-Null
+    Update-Library
+} })
+
+$helpText = @'
+RemoteWinPatcher - quick help
+==============================
+
+1. PUT THE PATCHES IN PLACE
+   Patches\2019   Windows Server 2019 (build 17763)
+   Patches\2022   Windows Server 2022 (build 20348)
+   Patches\2025   Windows Server 2025 (build 26100)
+   Supported: .msu .cab .msi .exe. Several files in one folder are installed in NAME order,
+   e.g.  01-checkpoint-kb5043080.msu, 02-december-kb5048667.msu, 03-agent.exe
+   Use leading zeros (01, 02 ... 10): name order is text order, so 10-x sorts before 2-x.
+
+2. ADD SERVERS
+   Type names (comma or space separated) and press Enter, or use Import list.
+   Each server is checked right away:  Ready / NoWinRM (use "Enable WinRM") / Unreachable.
+
+3. PATCH
+   Select servers, choose Reboot (IfRequired / Always / Never), click "Patch selected".
+   The confirmation shows every patch with the switches it will get.
+   Per server: all patches are installed one after the other, then ONE reboot at the end.
+
+DEFAULT SWITCHES (used when a patch has NO .json file)
+   .msu  wusa.exe "<file>" /quiet /norestart
+   .cab  dism.exe /Online /Add-Package /PackagePath:"<file>" /Quiet /NoRestart
+   .msi  msiexec.exe /i "<file>" /qn /norestart /l*v "<file>.log"
+   .exe  the installer type is detected:
+           Inno Setup          /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+           NSIS                /S
+           WiX Burn            /quiet /norestart
+           InstallShield       /s /v"/qn REBOOT=ReallySuppress"
+           Advanced Installer  /exenoui /qn /norestart
+           Microsoft / unknown /quiet /norestart
+   The patch library (bottom right) shows which switches each patch will get.
+
+PARAMETER FILE (optional, for any patch)
+   Put a .json with the SAME NAME as the patch next to it:   agent.exe  ->  agent.json
+   "Create example params" puts an exampleparams.json in every patch folder to copy.
+   Its "Arguments" REPLACE the default switches; the tool adds the patch file itself.
+
+   Example agent.json for an .exe:
+   {
+       "Arguments": "/S /norestart",
+       "SuccessExitCodes": [0],
+       "RebootExitCodes": [3010, 1641],
+       "TimeoutMinutes": 30
+   }
+
+   Example for an .msi with a property:
+   {
+       "Arguments": "/qn /norestart LICENSEKEY=ABC-123"
+   }
+
+   Arguments         required  switches for the installer
+   SuccessExitCodes  optional  exit codes that mean "installed"          (default 0)
+   RebootExitCodes   optional  exit codes that mean "installed, reboot"  (default 3010, 1641)
+   TimeoutMinutes    optional  max install time for this patch           (default from config.json)
+
+STATES
+   Ready        WinRM works, OS detected            Done         patched and verified
+   Queued       waiting for a free slot             NotVisible   installed without errors, but no KB in
+   Running      copying / installing                             Get-HotFix and the version did not change
+   Rebooting    waiting for the server              NeedsReboot  installed, reboot option prevented the reboot
+   NoWinRM      use "Enable WinRM"                  Failed       see the log
+   Unreachable  DNS / server off / firewall         Stale        no sign of life: "Release stuck server"
+
+LOGS
+   Logs\<SERVER>_yyyyMMdd_HHmmss.log   one new file per run, never overwritten
+   Logs\<SERVER>_history.log           added / removed / released by whom
+   Select a server to see its newest log; pick older runs in the list above the log.
+'@
+
+$ui.btnHelp.Add_Click({ Invoke-Safe {
+    $w = New-Object System.Windows.Window
+    $w.Title = "RemoteWinPatcher $ToolVersion - Help"
+    $w.Width = 860; $w.Height = 720; $w.Owner = $window; $w.WindowStartupLocation = 'CenterOwner'
+    $tb = New-Object System.Windows.Controls.TextBox
+    $tb.Text = $helpText; $tb.IsReadOnly = $true; $tb.FontFamily = 'Consolas'; $tb.FontSize = 12.5
+    $tb.VerticalScrollBarVisibility = 'Auto'; $tb.HorizontalScrollBarVisibility = 'Auto'; $tb.Padding = '10'; $tb.BorderThickness = '0'
+    $w.Content = $tb
+    [void]$w.ShowDialog()
+} })
 
 # ---- Timer: every 3 seconds start queued work and refresh what everyone else is doing ---------------
 $timer = New-Object System.Windows.Threading.DispatcherTimer

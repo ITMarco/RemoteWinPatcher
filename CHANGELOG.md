@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3 - 2026-12-14
+
+- **.exe patches** are supported, next to .msu, .cab and .msi.
+- **Default silent + no-restart switches** for every type. For an .exe, the installer type is detected: Inno Setup, NSIS, WiX Burn, InstallShield, Advanced Installer, Microsoft.
+- **Parameter file per patch:** `<patch name>.json` next to the patch. Its `Arguments` replace the default switches; optional `SuccessExitCodes`, `RebootExitCodes` and `TimeoutMinutes`. All patches are checked before anything is installed.
+- **Create example params** button: puts `exampleparams.json` in every patch folder where it is missing.
+- **One reboot per server after all its patches.** If an installer restarts the server itself, the tool waits and continues with the next patch. Per-patch results are kept in the status.
+- **New states:** `NotVisible` (installed, but the KB isn't in Get-HotFix and the version didn't change) and `NeedsReboot`.
+- **Logs:** a new file per run (`<SERVER>_yyyyMMdd_HHmmss.log`), never overwritten, plus a `<SERVER>_history.log`. The log panel has a list to open older runs.
+- **Help** button with a short guide and examples.
+- The patch library and the patch confirmation show the switches each patch will get.
+
 ## 0.2 - 2026-12-11
 
 First public version.

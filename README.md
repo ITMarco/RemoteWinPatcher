@@ -6,6 +6,8 @@ Several admins can use it at the same time and they all see the same live status
 
 Built with PowerShell and WPF, so there's nothing to install on the servers or on the admin PCs.
 
+**Contents:** [Download](#download) · [Setting it up](#setting-it-up) · [Silent switches and parameter files](#silent-switches-and-parameter-files) · [Using it](#using-it) · [Logs](#logs) · [Several admins at once](#several-admins-at-once) · [Settings](#settings-configjson) · [Requirements](#requirements) · [Technical documentation](#technical-documentation) · [Troubleshooting](#troubleshooting) · [Legacy script](#legacy-script)
+
 ## Download
 
 Get `RemoteWinPatcher-<version>.zip` from the [Releases](../../releases) page and extract it.
@@ -28,16 +30,55 @@ Get-ChildItem -Path <extracted folder> -Recurse | Unblock-File
   PatchWorker.ps1          does the work for one server (runs in the background)
   PatchCommon.ps1          shared functions
   config.json              settings (created on first start, see below)
-  Patches\2019\            put the Server 2019 patches here
+  Patches\2019\            put the Server 2019 patches here (+ optional <patch>.json, exampleparams.json)
   Patches\2022\            put the Server 2022 patches here
   Patches\2025\            put the Server 2025 patches here
   Status\                  one status file per server (+ a .lock file while it is being patched)
-  Logs\                    one log file per server
+  Logs\                    one log file per run, plus a history log per server
 ```
 
 3. Put the patches in the folder for their OS. If one OS needs more than one file, they are installed **in name order**.
-   For example, Server 2025 needs its checkpoint update before the monthly update, so name them `1-checkpoint ....msu` and `2-december ....msu`.
-   Supported file types: `.msu`, `.cab`, `.msi`.
+   For example, Server 2025 needs its checkpoint update before the monthly update, so name them `01-checkpoint ....msu` and `02-december ....msu`. Use leading zeros: name order is text order, so `10-...` would come before `2-...`.
+   Supported file types: `.msu`, `.cab`, `.msi`, `.exe`.
+
+## Silent switches and parameter files
+
+Without a parameter file, each patch gets the recommended **silent + no-restart** switches for its type. The tool never lets an installer reboot the server by itself; it does one reboot at the end, after all of that server's patches.
+
+| Patch | Default command |
+|---|---|
+| .msu | `wusa.exe "<file>" /quiet /norestart` |
+| .cab | `dism.exe /Online /Add-Package /PackagePath:"<file>" /Quiet /NoRestart` |
+| .msi | `msiexec.exe /i "<file>" /qn /norestart /l*v "<file>.log"` |
+| .exe: Inno Setup | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-` |
+| .exe: NSIS | `/S` |
+| .exe: WiX Burn bundle | `/quiet /norestart` |
+| .exe: InstallShield | `/s /v"/qn REBOOT=ReallySuppress"` |
+| .exe: Advanced Installer | `/exenoui /qn /norestart` |
+| .exe: Microsoft / not recognised | `/quiet /norestart` |
+
+For an .exe, the tool detects the installer type from the file itself. The patch library in the window shows the switches each patch will get, and where they come from.
+
+**Parameter file:** to use your own switches, put a `.json` with the **same name as the patch** next to it, for example `agent.exe` -> `agent.json`. Its `Arguments` **replace** the default switches; the tool adds the patch file itself.
+The **Create example params** button puts an `exampleparams.json` in every patch folder where it is missing, ready to copy and rename.
+
+```json
+{
+    "Arguments": "/S /norestart",
+    "SuccessExitCodes": [0],
+    "RebootExitCodes": [3010, 1641],
+    "TimeoutMinutes": 30
+}
+```
+
+| Setting | | Meaning |
+|---|---|---|
+| Arguments | required | Switches for the installer. They replace the defaults. |
+| SuccessExitCodes | optional | Exit codes that mean "installed". Default: 0. |
+| RebootExitCodes | optional | Exit codes that mean "installed, reboot needed". Default: 3010, 1641. |
+| TimeoutMinutes | optional | Longest install time for this patch. Default: `InstallTimeoutMinutes` from config.json. |
+
+If an installer restarts the server by itself (exit code 1641), the tool waits for the server to come back, then continues with the remaining patches.
 
 ## Using it
 
@@ -48,7 +89,8 @@ Get-ChildItem -Path <extracted folder> -Recurse | Unblock-File
 - **Enable WinRM:** for servers marked NoWinRM, on any OS. The tool runs `Enable-PSRemoting` on the server, first through WMI (DCOM) and, if that is blocked, through a temporary service over SMB (the way PsExec works, with nothing extra to install). It then waits until WinRM answers and detects the OS.
 - **Patch selected:** select servers and pick a reboot option (IfRequired / Always / Never). The tool shows which patches each server will get, and asks you to confirm.
 - **Max at once:** sets how many servers *your* tool patches at the same time.
-- **Log panel:** select one server to see its log.
+- **Log panel:** select one server to see its newest log. Older runs are in the list above the log.
+- **Help:** a short guide with examples, inside the window.
 - **Cancel queued:** takes servers out of your queue before they start. A run that has already started is not stopped.
 - **Release stuck server:** for a server marked **Stale**, meaning there has been no sign of life for `StaleMinutes` (for example because the PC running it was switched off). Check the server, release it, then patch it again.
 - **Remove:** takes servers off the list. Their log files are kept.
@@ -57,9 +99,21 @@ For each server, the tool:
 1. checks that WinRM works,
 2. reads the build number (17763 = 2019, 20348 = 2022, 26100 = 2025),
 3. checks free disk space,
-4. copies and installs each patch as SYSTEM, then deletes the copied file,
-5. reboots when needed and waits until the server is back, and
-6. writes the version before and after the patch (for example `20348.2966 -> 20348.3091`).
+4. checks every patch and its .json before installing anything,
+5. copies and installs each patch as SYSTEM, then deletes the copied file,
+6. reboots once at the end when needed, and waits until the server is back, and
+7. verifies the result and writes the version before and after (for example `20348.2966 -> 20348.3091`).
+
+Results after a patch run:
+- **Done**: installed and verified. A Windows update counts as verified when its KB shows in `Get-HotFix` **or** the Windows version went up. `Get-HotFix` doesn't list every update.
+- **NotVisible** (yellow): installed without errors, but the KB isn't listed and the version didn't change. Check the server, for example with `DISM /Online /Get-Packages`.
+- **NeedsReboot** (light blue): installed, but the server still needs a reboot because of the reboot option you chose.
+- **Failed**: see the log. The status lists which patches were done before the failure.
+
+## Logs
+
+- `Logs\<SERVER>_yyyyMMdd_HHmmss.log`: one new file per run (patch, detection or Enable WinRM). Existing files are never overwritten.
+- `Logs\<SERVER>_history.log`: who added, removed or released the server (appended).
 
 ## Several admins at once
 
@@ -93,6 +147,295 @@ For each server, the tool:
 .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Patch -Reboot IfRequired
 .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode EnableWinRM
 ```
+
+## Technical documentation
+
+### Architecture
+
+```
+ Admin PC 1                         File share (\\fs01\patching)            Servers
+ ┌──────────────────────┐           ┌──────────────────────────┐            ┌─────────────────────────┐
+ │ PatchTool.ps1        │ read/write│ config.json              │            │ C:\Temp\Patches\        │
+ │ (window, every 3 s)  │◄─────────►│ Status\<SERVER>.json     │            │   patch files (copied)  │
+ │   │ starts           │           │ Status\<SERVER>.lock     │            │   RemotePatchInstall.*  │
+ │   ▼                  │           │ Logs\<SERVER>_*.log      │            │                         │
+ │ PatchWorker.ps1      │──────────►│ Patches\2019|2022|2025\  │            │ Scheduled task as SYSTEM│
+ │ (1 process / server) │  WinRM    └──────────────────────────┘            │ runs wusa/dism/msiexec/ │
+ │                      │─────────────────────────────────────────────────►│ the .exe                │
+ └──────────────────────┘                                                   └─────────────────────────┘
+ Admin PC 2 … same tool, same share: sees the same status, respects the same locks
+```
+
+- **No central service.** Each admin runs the window from the share. The window only reads and writes small files on the share.
+- **One worker process per server and per run.** It is started hidden (`powershell.exe -ExecutionPolicy Bypass -File PatchWorker.ps1 ...`) on the PC of the admin who started the run.
+  - A worker is a separate process, so it keeps running when the window is closed.
+  - It dies with the PC (shutdown, logoff). After `StaleMinutes` such a run shows as **Stale**.
+- **All communication with a server goes over WinRM** (PowerShell Remoting), with the admin's own Windows account. The only exception is **Enable WinRM**, which uses WMI/DCOM or SMB because WinRM isn't there yet.
+
+### Files
+
+| File | What it does |
+|---|---|
+| `Start-PatchTool.cmd` | Starts `PatchTool.ps1` hidden, in STA mode (needed for WPF), with `-ExecutionPolicy Bypass`. |
+| `PatchTool.ps1` | The window: the server list, the queue, starting the workers, the log and library panels, and the buttons. Parameter: `-Root <data folder>` (default: the script's own folder). |
+| `PatchWorker.ps1` | The work for one server: WinRM check, OS detection, enabling WinRM, patching, reboot and verification. Can also be run by hand (see below). |
+| `PatchCommon.ps1` | Shared functions: the version number (`$ToolVersion`), the OS map, config, status/lock/log files, patch sets, parameter files, switches, installer detection, exit codes, and the SYSTEM wrapper script. |
+| `build-release.ps1` | Builds `dist\RemoteWinPatcher-<version>.zip`. |
+| `legacy\Invoke-RemotePatch.ps1` | The 0.1 single script (no window). |
+
+### OS detection
+
+The worker reads `Win32_OperatingSystem.BuildNumber` and `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\UBR` on the server.
+
+| Build | OS | Patch folder |
+|---|---|---|
+| 17763 | Windows Server 2019 | `Patches\2019` |
+| 20348 | Windows Server 2022 | `Patches\2022` |
+| 26100 | Windows Server 2025 | `Patches\2025` |
+| other | shown with its own name | none: state **NotSupported** |
+
+The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulative update raises the UBR. To add an OS, add a line to `$OsMap` in `PatchCommon.ps1`.
+
+### What a patch run does, step by step
+
+1. **Lock.** The window creates `Status\<SERVER>.lock`. That is an atomic "create new file", so only one admin can get it. It then creates the run's log file and queues the server.
+2. **Start.** When a slot is free (**Max at once**), the window starts `PatchWorker.ps1 -Mode Patch -LockTaken -LogFile <file>`.
+3. **WinRM check.** DNS lookup, TCP 5985 (2.5 s timeout), then `Test-WSMan -Authentication Default`. If the check fails, the run stops.
+4. **Connect and detect.** `New-PSSession`, then the OS, build/UBR, free space on the drive of `RemoteFolder`, and whether a reboot is pending (the CBS `RebootPending` and WU `RebootRequired` registry keys).
+5. **Pre-flight.** Every patch in the OS folder is checked: its `.json` must be valid, have `Arguments`, and have numeric exit codes. The switches are worked out and logged. If any patch has a problem, **nothing** is installed.
+6. **Disk check.** About 2 × (the largest patch, or all patches when `RemovePatchAfterInstall` is false) + `MinFreeSpaceGB` must be free.
+7. **For each patch, in name order:**
+   - If the file name contains `KBnnnnnnn` and `Get-HotFix` already lists it, the patch is skipped (**AlreadyInstalled**).
+   - **Copy** with `Copy-Item -ToSession`, in a background job. Progress (MB copied) is reported every 10 s, and the size is checked afterwards.
+   - **Install** through a scheduled task running as SYSTEM (see *Remote execution*). The result is polled every 15 s, up to the timeout.
+   - The exit code is turned into a result (see *Exit codes*) and saved in `PatchResults`.
+   - The copied file is deleted (`RemovePatchAfterInstall`).
+   - **Failed**: the run stops. The remaining patches are skipped and there is no reboot.
+   - **1641** (the installer restarts the server itself): the worker waits for the reboot, reconnects, and continues with the next patch.
+8. **One reboot at the end**, depending on the reboot option:
+   - *Always*: when anything was installed since the last restart.
+   - *IfRequired*: when a patch returned a reboot code (3010, or what the `.json` says).
+   - *Never*: no reboot.
+   - The reboot command is `shutdown /r /t 10 /d p:2:17`. The worker waits 45 s, then checks every 15 s for a newer `LastBootUpTime`, up to `RebootTimeoutMinutes`.
+9. **Verify** (see *Verification*), then write the final state, `LastResult` and `LastRun`.
+10. **Clean up.** The session is closed and the lock removed, also when something fails.
+
+### Remote execution (why a scheduled task)
+
+`wusa.exe` refuses to run inside a WinRM session, and a WinRM session can't reach other network resources (the "double hop" problem). So the worker:
+
+1. writes three files into `RemoteFolder` on the server:
+   - `RemotePatchInstall.ps1`: the wrapper script,
+   - `patchjob.json`: the program, arguments and result file,
+   - and clears any old `RemotePatchInstall.result.json`.
+2. registers the scheduled task **`RemotePatchInstall`** as `SYSTEM` (highest privileges), with an execution limit equal to the patch timeout, and starts it.
+3. The wrapper runs `Start-Process <exe> <arguments> -Wait` and writes `{ ExitCode, Error, Finished }` to `RemotePatchInstall.result.json`.
+4. The worker polls that file every 15 s. Afterwards it removes the task and the helper files, whether the install worked or not.
+
+The patch itself runs **as SYSTEM**, with no desktop. An installer that waits for user input hangs until its timeout, which is why the silent switches matter.
+
+### Silent switches: how they are chosen
+
+1. If `<patch name>.json` exists, its `Arguments` are used, and the tool adds the file:
+   - `.msu`: `wusa.exe "<file>" <Arguments>`
+   - `.cab`: `dism.exe /Online /Add-Package /PackagePath:"<file>" <Arguments>`
+   - `.msi`: `msiexec.exe /i "<file>" <Arguments>`
+   - `.exe`: `"<file>" <Arguments>`
+2. If not, the defaults from the table above are used. For an `.exe`, the installer type is detected **on the admin PC**, from the file's version info and its **first 8 MB**. The first match wins:
+
+| Check (in this order) | Type |
+|---|---|
+| `.wixburn` section in the file | WiX Burn |
+| text `Inno Setup` in the file or version info | Inno Setup |
+| `NullsoftInst`, `Nullsoft.NSIS` or `Nullsoft Install` in the file | NSIS |
+| `Advanced Installer` in the file or version info | Advanced Installer |
+| `InstallShield` in the file or version info | InstallShield |
+| `Microsoft` in the version info | Microsoft |
+| none of these | Unknown (`/quiet /norestart`) |
+
+The result is cached per file (path + size + date). The library panel and the patch confirmation show the switches and where they come from.
+
+### Exit codes
+
+| Exit code | Result | Note |
+|---|---|---|
+| codes in `RebootExitCodes` of the `.json` | SuccessRebootRequired (SuccessRebootInitiated for 1641) | checked first |
+| codes in `SuccessExitCodes` of the `.json` | Success | |
+| 0 | Success | |
+| 3010 | SuccessRebootRequired | |
+| 1641 | SuccessRebootInitiated | the installer restarts the server itself |
+| 2359302 (0x00240006) | AlreadyInstalled | wusa |
+| 1638 | AlreadyInstalled | msi: same or newer version installed |
+| -2145124329 (0x80240017) | NotApplicable | wusa: wrong OS or patch already superseded |
+| -2146497506 (0x800F081E) | NotApplicable | dism |
+| anything else | Failed | the run stops |
+
+### Verification
+
+Only **.msu and .cab** patches are verified. For .msi and .exe, the exit code decides.
+
+- **Done** when at least one KB from the file names is listed by `Get-HotFix`, **or** the UBR went up (same build).
+- **NotVisible** when an .msu/.cab was installed without errors, but no KB is listed **and** the UBR didn't change.
+- **NeedsReboot** when a patch asked for a reboot but the reboot option prevented it. Verification then waits for a later run.
+- If the version went up but a KB isn't listed, the result is **Done** with a note, because `Get-HotFix` (`Win32_QuickFixEngineering`) doesn't list every update.
+
+### States
+
+| State | Colour | Meaning | Active* |
+|---|---|---|---|
+| New | white | just added | |
+| Detecting | light yellow | WinRM check / OS detection queued or running | yes |
+| Enabling | light yellow | Enable WinRM queued or running | yes |
+| Ready | white | WinRM works, OS known | |
+| NoWinRM | orange | the server answers, but WinRM is closed or refuses your account | |
+| Unreachable | purple | not in DNS, or no answer on 5985/445/135 | |
+| NotSupported | grey | OS is not 2019/2022/2025 | |
+| Queued | blue | waiting for a free slot in someone's window | yes |
+| Running | yellow | copying / installing / verifying | yes |
+| Rebooting | orange-yellow | waiting for the server to come back | yes |
+| Done | green | finished and verified | |
+| NotVisible | yellow | installed, but not visible on the server | |
+| NeedsReboot | light blue | installed, reboot still needed | |
+| Failed | red | see `LastResult` and the log | |
+| Cancelled | grey | removed from the queue before it started | |
+| Released | grey | an admin released a stuck server | |
+| Stale | darker red | *shown only*: an active state with no sign of life for `StaleMinutes` | |
+
+\* Active states have a heartbeat. Workers update it every 10–15 s while they wait; the window updates it every 60 s for its queued servers.
+
+### Status file (`Status\<SERVER>.json`)
+
+| Field | Meaning |
+|---|---|
+| Server | upper-case name |
+| OS, Build, Version, PatchFolder | from the last detection (`Version` = build.UBR) |
+| State, Step | current state and step text (the grid columns) |
+| Owner | `DOMAIN\user@PC` of whoever last acted on the server |
+| Heartbeat | last sign of life of the active run (ISO time) |
+| LastUpdate | last time the file was written |
+| LastResult, LastRun | summary and time of the last patch run |
+| PatchResults | per patch: `<file>: <result>` from the last run |
+| PendingReboot, FreeGB | from the last detection |
+| AddedBy, AddedAt | who added the server, and when |
+
+Writes go to a temporary file first, which is then swapped in with `File.Replace`, so readers never see a half-written file. Reads retry briefly while a swap happens.
+
+### Locks and working together
+
+- `Status\<SERVER>.lock` holds `DOMAIN\user@PC <time>`. It's created with `FileMode.CreateNew`, which is atomic on SMB: if two admins click at the same moment, only one gets it.
+- The lock exists from **queued** until the worker ends, and is removed in a `finally` block, also on errors.
+- A detection or Enable WinRM never takes the lock. While a server is locked, it won't change that server's State, Step or Owner.
+- If a worker process ends without writing a final state (for example it was killed), the window that started it marks the server **Failed** and removes the lock.
+- **Release stuck server** only works on a server that is **Stale** (an active state with a heartbeat older than `StaleMinutes`), or that still has a lock file while nothing is active. A server that is active with a fresh heartbeat, or that runs in your own window, can't be released.
+- **Throttling:** *Max at once* limits the patch runs of **your** window. Detections and Enable WinRM share a separate limit, `DetectParallel`. Every admin's window has its own limits.
+- Closing the window cancels **your** queued servers (and releases their locks). Runs that have already started keep going.
+
+### WinRM check and Enable WinRM
+
+**Check** (on add, Detect OS, and at the start of every run):
+- DNS lookup fails: **Unreachable**.
+- Port 5985 closed and 445 or 135 open: **NoWinRM**.
+- 5985, 445 and 135 all closed: **Unreachable**.
+- 5985 open but `Test-WSMan -Authentication Default` fails: **NoWinRM**, with the error.
+
+**Enable WinRM** runs this on the server:
+`Enable-PSRemoting -Force -SkipNetworkProfileCheck; Set-Service WinRM -StartupType Automatic; Start-Service WinRM`
+The command is sent Base64-encoded, so no quoting problems.
+1. **WMI/DCOM** (port 135 + dynamic RPC): `Win32_Process.Create` through a DCOM CIM session.
+2. If that fails, a **temporary service over SMB** (port 445): `sc.exe \\server create PatchToolEnableWinRM binPath= "cmd.exe /c powershell ..."`, then `sc start` and `sc delete`.
+   - `sc start` reports error 1053 because cmd.exe isn't a real service. The command still runs.
+3. The tool then checks WinRM every 10 s for up to 2 minutes, and detects the OS.
+
+`-SkipNetworkProfileCheck` creates the firewall rule for the *Public* profile only for the **local subnet**. If you're in another subnet and the server's network is Public, use a GPO or set the network to Domain/Private.
+
+### Network ports and rights
+
+| From admin PC to server | Used for |
+|---|---|
+| TCP 5985 (WinRM HTTP, Kerberos-encrypted) | everything: detection, copy, install, reboot, verify |
+| TCP 135 + dynamic RPC | Enable WinRM, method 1 (WMI/DCOM) |
+| TCP 445 (SMB) | Enable WinRM, method 2 (service); also a reachability hint |
+
+| Who | Needs |
+|---|---|
+| Admin account | local admin on the servers (a domain account, so Kerberos works) |
+| Admins | read/write on the share: `Status`, `Logs`, `config.json` |
+| Admins who manage patches | write on `Patches` |
+
+### Security notes
+
+- **Whatever is in `Patches\` runs as SYSTEM on your servers.** Allow write access to the `Patches` folder (and the tool's `.ps1` files) only for the people who may deploy patches. Everyone else gets read-only.
+- The tool doesn't store passwords. It uses the Windows login of the admin running it.
+- WinRM over HTTP (5985) is encrypted by Kerberos in a domain. The tool doesn't change TrustedHosts and doesn't use CredSSP.
+- Status and log files contain server names, user names and results. Keep the share internal.
+
+### Running the worker by hand
+
+```powershell
+.\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Detect
+.\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode EnableWinRM
+.\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Patch -Reboot IfRequired
+```
+
+| Parameter | Values | Meaning |
+|---|---|---|
+| -Root | path | data folder (share) |
+| -Server | name | the server |
+| -Mode | Detect (default), EnableWinRM, Patch | what to do |
+| -Reboot | IfRequired (default), Always, Never | Patch mode only |
+| -LockTaken | switch | the window already holds the lock. Without it, the worker takes the lock itself. |
+| -LogFile | path | log file to continue in; without it, a new one is created |
+
+Exit code: 0 = finished (also for NotSupported/Unreachable during detection), 1 = failed.
+
+### Building a release
+
+1. Set `$ToolVersion` in `PatchCommon.ps1`, and add the changes to `CHANGELOG.md`.
+2. Run `.\build-release.ps1`. It creates `dist\RemoteWinPatcher-<version>.zip` with:
+   - the tool files, README, CHANGELOG and `legacy\`,
+   - `Patches\2019|2022|2025\` with an `exampleparams.json` and a placeholder text.
+   - The paths inside the zip use `/`, so any unzip tool works.
+3. Commit, tag and publish:
+
+```powershell
+git add .
+git commit -m "RemoteWinPatcher <version>"
+git push
+git tag v<version>
+git push origin v<version>
+gh release create v<version> .\dist\RemoteWinPatcher-<version>.zip --title "RemoteWinPatcher <version>" --notes-file .\dist\RELEASE-<version>.md
+```
+
+`.gitignore` keeps `config.json`, `Status\`, `Logs\`, `Patches\` and `dist\` out of the repository.
+
+**Upgrading a share:** replace the four tool files (`Start-PatchTool.cmd`, `PatchTool.ps1`, `PatchWorker.ps1`, `PatchCommon.ps1`). `config.json`, `Status`, `Logs` and `Patches` stay. New settings get their defaults automatically.
+
+### Limits
+
+- Patch runs depend on the PC of the admin who started them. If that PC shuts down, the run stops and shows as **Stale**.
+- Only Windows Server 2019, 2022 and 2025 are patched. Other OS versions are detected and shown, but not patched.
+- Installer detection for `.exe` is a best guess. For anything unusual, add a `.json`.
+- `Get-HotFix` doesn't list every update, so verification also uses the Windows version (UBR).
+- No scheduling: a run starts when you click **Patch selected**.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Window doesn't open | Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File <folder>\PatchTool.ps1` to see the error. Keep all four tool files in one folder. After a download: `Get-ChildItem -Recurse \| Unblock-File`. |
+| **Unreachable**: name not found in DNS | Check the name; use the FQDN. |
+| **Unreachable**: no answer on 5985/445/135 | The server is off, or its firewall blocks everything from your PC. |
+| **NoWinRM**: port 5985 closed | Use **Enable WinRM**, or set WinRM via GPO. |
+| **NoWinRM**: WinRM refused us | Your account isn't a local admin, or Kerberos fails (an IP or alias instead of the server name, or not in the domain). |
+| Enable WinRM: "RPC server is unavailable" twice | WMI (135) and SMB (445) are both blocked from your PC. Enable WinRM through a GPO or on the console. |
+| Enable WinRM worked, but still NoWinRM | The firewall rule only allows your subnet (Public profile). Use a GPO, or set the network to Domain/Private. |
+| "Not enough free space" | Free up space on the server, or set `RemoteFolder` to a drive with room. |
+| "Patch folder not ready" | A `.json` is invalid, has no `Arguments`, or has non-numeric exit codes. The message names the file. |
+| Install hangs until the timeout | The installer waits for input: wrong silent switches. Add or fix the `.json`, and test the switches by hand on one server. |
+| Failed with exit code 0x80240017 | NotApplicable: wrong patch for this OS, or it's superseded. For Server 2025, check that the checkpoint update comes first (name order). |
+| **NotVisible** | Run `DISM /Online /Get-Packages` or check *Installed updates* on the server. Check that the right patch is in the right folder. |
+| **Stale** | The PC running the worker was shut down or lost the share. Check the server, use **Release stuck server**, and run it again. |
+| `10-...` installed before `2-...` | Name order is text order: use `01-`, `02-` ... |
 
 ## Legacy script
 

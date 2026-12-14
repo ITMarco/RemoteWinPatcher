@@ -16,10 +16,12 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'legacy') -Force | Out-Null
 
 Copy-Item -Path (Join-Path $here '*') -Include 'Start-PatchTool.cmd', 'PatchTool.ps1', 'PatchWorker.ps1', 'PatchCommon.ps1', 'README.md', 'CHANGELOG.md' -Destination $stage
 Copy-Item -Path (Join-Path $here 'legacy\Invoke-RemotePatch.ps1') -Destination (Join-Path $stage 'legacy')
+. (Join-Path $here 'PatchCommon.ps1')
 foreach ($os in '2019', '2022', '2025') {
     New-Item -ItemType Directory -Path (Join-Path $stage "Patches\$os") -Force | Out-Null
-    Set-Content -Path (Join-Path $stage "Patches\$os\PUT-SERVER-$os-PATCHES-HERE.txt") -Value "Put the .msu / .cab / .msi files for Windows Server $os in this folder. They are installed in name order."
+    Set-Content -Path (Join-Path $stage "Patches\$os\PUT-SERVER-$os-PATCHES-HERE.txt") -Value "Put the .msu / .cab / .msi / .exe files for Windows Server $os in this folder. They are installed in name order. Optional: <patch name>.json with parameters - see exampleparams.json."
 }
+[void](New-ExampleParamsFiles $stage)
 
 $zip = Join-Path $dist "$name.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue

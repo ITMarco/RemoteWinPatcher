@@ -9,7 +9,8 @@
         .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Detect
         .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Patch -Reboot IfRequired
 
-    Progress goes to <Root>\Status\<SERVER>.json (shown in the window) and <Root>\Logs\<SERVER>.log.
+    Progress goes to <Root>\Status\<SERVER>.json (shown in the window) and to a new log file per run:
+    <Root>\Logs\<SERVER>_yyyyMMdd_HHmmss.log
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +18,8 @@ param(
     [Parameter(Mandatory)][string]$Server,
     [ValidateSet('Detect', 'Patch', 'EnableWinRM')][string]$Mode = 'Detect',
     [ValidateSet('Always', 'IfRequired', 'Never')][string]$Reboot = 'IfRequired',
-    [switch]$LockTaken      # the window already took the server's lock
+    [switch]$LockTaken,     # the window already took the server's lock
+    [string]$LogFile        # log file of this run (the window creates it when queueing); new one if empty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,9 +32,10 @@ $cfg = Get-ToolConfig $Root
 $me = Get-UserTag
 $taskName = 'RemotePatchInstall'
 $remoteFolder = $cfg.RemoteFolder
+if (-not $LogFile) { $LogFile = New-RunLogFile $Root $Server }
 
 function Write-Log([string]$Message, [string]$Level = 'INFO') {
-    try { Write-PatchLog $Root $Server $Message $Level } catch { }
+    try { Write-PatchLog $Root $Server $Message $Level -LogFile $LogFile } catch { }
     Write-Verbose $Message
 }
 
@@ -163,14 +166,13 @@ function Copy-PatchToServer($session, $file, [string]$stepText) {
     if ($remoteSize -ne $file.Length) { throw "Copy of $($file.Name) is incomplete ($remoteSize of $($file.Length) bytes)." }
 }
 
-function Install-PatchOnServer($session, [string]$fileName, [string]$stepText) {
+function Install-PatchOnServer($session, $patch, $params, [string]$stepText) {
+    $fileName = $patch.Name
     $remotePatch = Join-Path $remoteFolder $fileName
-    switch ([IO.Path]::GetExtension($fileName).ToLower()) {
-        '.msu' { $exe = 'wusa.exe';    $arguments = "`"$remotePatch`" /quiet /norestart" }
-        '.cab' { $exe = 'dism.exe';    $arguments = "/Online /Add-Package /PackagePath:`"$remotePatch`" /Quiet /NoRestart" }
-        '.msi' { $exe = 'msiexec.exe'; $arguments = "/i `"$remotePatch`" /qn /norestart /l*v `"$remotePatch.log`"" }
-    }
-    Write-Log "Running: $exe $arguments"
+    $command = Get-PatchCommand $patch $remotePatch $params
+    $exe = $command.Exe; $arguments = $command.Arguments
+    $timeoutMinutes = if ($params -and $params.PSObject.Properties['TimeoutMinutes'] -and [int]$params.TimeoutMinutes -gt 0) { [int]$params.TimeoutMinutes } else { [int]$cfg.InstallTimeoutMinutes }
+    Write-Log "Running: $exe $arguments   (switches: $($command.Source); timeout $timeoutMinutes min)"
 
     Invoke-Command -Session $session -ScriptBlock {
         param($folder, $taskName, $wrapper, $exe, $arguments, $timeoutMin)
@@ -185,15 +187,15 @@ function Install-PatchOnServer($session, [string]$fileName, [string]$stepText) {
         $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMin) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $taskName
-    } -ArgumentList $remoteFolder, $taskName, $PatchWrapperScript, $exe, $arguments, $cfg.InstallTimeoutMinutes
+    } -ArgumentList $remoteFolder, $taskName, $PatchWrapperScript, $exe, $arguments, $timeoutMinutes
 
     $start = Get-Date
-    $deadline = $start.AddMinutes($cfg.InstallTimeoutMinutes)
+    $deadline = $start.AddMinutes($timeoutMinutes)
     $resultFile = Join-Path $remoteFolder "$taskName.result.json"
     $result = $null
     try {
         while (-not $result) {
-            if ((Get-Date) -gt $deadline) { throw "Install of $fileName did not finish within $($cfg.InstallTimeoutMinutes) minutes." }
+            if ((Get-Date) -gt $deadline) { throw "Install of $fileName did not finish within $timeoutMinutes minutes." }
             Start-Sleep -Seconds 15
             $result = Invoke-Command -Session $session -ScriptBlock {
                 param($f) if (Test-Path $f) { Get-Content -Raw $f | ConvertFrom-Json }
@@ -293,8 +295,19 @@ try {
 
     # ---- Patch mode ------------------------------------------------------------------------------
     $patches = @(Get-PatchSet $Root $folder)
-    if (-not $patches.Count) { throw "No patches in Patches\$folder. Put the .msu files for $osName there." }
+    if (-not $patches.Count) { throw "No patches in Patches\$folder. Put the patch files for $osName there." }
     Write-Log "Patches for ${osName}: $($patches.Name -join ', ')"
+
+    # Check every patch and its .json before anything is copied or installed
+    $problems = @($patches | ForEach-Object { Test-PatchReady $_ } | Where-Object { $_ })
+    if ($problems) { throw ('Patch folder not ready, nothing was installed: ' + ($problems -join ' | ')) }
+    $paramsByName = @{}
+    foreach ($p in $patches) {
+        $paramsByName[$p.Name] = Read-PatchParams $p
+        $c = Get-PatchCommand $p (Join-Path $remoteFolder $p.Name) $paramsByName[$p.Name]
+        Write-Log "  $($p.Name): switches '$($c.Switches)' ($($c.Source))"
+    }
+    Set-Status @{ PatchResults = @() }
     if ($info.PendingReboot) { Write-Log 'Server already had a reboot pending before patching.' 'WARN' }
 
     $needBytes = if ($cfg.RemovePatchAfterInstall) { ($patches | Measure-Object Length -Maximum).Maximum } else { ($patches | Measure-Object Length -Sum).Sum }
@@ -305,16 +318,21 @@ try {
 
     Invoke-Command -Session $session { param($f) New-Item -ItemType Directory -Path $f -Force | Out-Null } -ArgumentList $remoteFolder
 
-    $results = @(); $installed = 0; $needReboot = $false; $kbs = @(); $i = 0
+    $results = New-Object System.Collections.Generic.List[string]   # remembered per patch, also in the status file
+    $installed = 0; $osInstalled = 0; $installedSinceReboot = 0; $needReboot = $false
+    $kbs = @(); $rebootCount = 0; $bootTime = $info.LastBoot; $i = 0
     foreach ($p in $patches) {
         $i++
         $stepText = "Patch $i/$($patches.Count): $($p.Name)"
+        $params = $paramsByName[$p.Name]
+        $isOsPatch = $p.Extension.ToLower() -in '.msu', '.cab'
         $kb = if ($p.Name -match '(KB\d{6,8})') { $Matches[1].ToUpper() } else { $null }
         if ($kb) {
-            $kbs += $kb
+            if ($isOsPatch) { $kbs += $kb }
             if (Invoke-Command -Session $session { param($id) [bool](Get-HotFix -Id $id -ErrorAction SilentlyContinue) } -ArgumentList $kb) {
                 Write-Log "$stepText - $kb is already installed, skipped."
-                $results += "$($p.Name): AlreadyInstalled"; continue
+                $results.Add("$($p.Name): AlreadyInstalled"); Set-Status @{ PatchResults = @($results) }
+                continue
             }
         }
 
@@ -324,65 +342,89 @@ try {
 
         Write-Log "$stepText - installing"
         Set-Status @{ Step = "$stepText - installing" }
-        $code = Install-PatchOnServer $session $p.Name $stepText
-        $status = Get-InstallStatus $code
+        $code = Install-PatchOnServer $session $p $params $stepText
+        $status = Get-InstallStatus $code $params
         $level = if ($status -eq 'Failed') { 'ERROR' } elseif ($status -like 'Success*') { 'OK' } else { 'WARN' }
         Write-Log ("{0} - {1} (exit code {2} / 0x{3:X8})" -f $stepText, $status, $code, $code) $level
-        $results += "$($p.Name): $status"
+        $results.Add("$($p.Name): $status"); Set-Status @{ PatchResults = @($results) }
 
         if ($cfg.RemovePatchAfterInstall) {
             Invoke-Command -Session $session { param($f) Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } -ArgumentList (Join-Path $remoteFolder $p.Name)
         }
         if ($status -eq 'Failed') { throw ("{0} failed with exit code {1} (0x{1:X8}). Remaining patches skipped, no reboot." -f $p.Name, $code) }
-        if ($status -like 'Success*') { $installed++ }
+        if ($status -like 'Success*') { $installed++; $installedSinceReboot++; if ($isOsPatch) { $osInstalled++ } }
         if ($status -in 'SuccessRebootRequired', 'SuccessRebootInitiated') { $needReboot = $true }
-        if ($status -eq 'SuccessRebootInitiated') { break }   # installer is already rebooting the server
+
+        if ($status -eq 'SuccessRebootInitiated') {
+            # The installer restarts the server by itself: wait until it is back, then go on with the next patch
+            Write-Log "$stepText - the installer is restarting the server; waiting before the next patch." 'WARN'
+            Set-Status @{ State = 'Rebooting'; Step = "$stepText - installer is restarting the server" }
+            Remove-PSSession $session -ErrorAction SilentlyContinue; $session = $null
+            $session = Wait-ForReboot $bootTime
+            $bootTime = Invoke-Command -Session $session { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime }
+            $rebootCount++; $needReboot = $false; $installedSinceReboot = 0
+            Write-Log 'Server is back online - continuing with the remaining patches.' 'OK'
+            Set-Status @{ State = 'Running'; Step = 'Continuing after restart' }
+            Invoke-Command -Session $session { param($f) New-Item -ItemType Directory -Path $f -Force | Out-Null } -ArgumentList $remoteFolder
+        }
     }
 
-    # ---- Reboot ------------------------------------------------------------------------------------
-    $initiated = $results -match 'SuccessRebootInitiated'
+    # ---- One reboot at the end, after ALL patches of this server -----------------------------------
     $doReboot = switch ($Reboot) {
-        'Always'     { $installed -gt 0 }
+        'Always'     { $installedSinceReboot -gt 0 }
         'IfRequired' { $needReboot }
         'Never'      { $false }
     }
-    if ($initiated) { $doReboot = $true }
-    $rebooted = $false
-
     if ($doReboot) {
-        $bootBefore = $info.LastBoot
-        Set-Status @{ State = 'Rebooting'; Step = 'Rebooting' }
-        if (-not $initiated) {
-            Write-Log 'Rebooting server.'
-            Invoke-Command -Session $session { shutdown.exe /r /t 10 /d p:2:17 /c 'Reboot after patch install (RemoteWinPatcher)' }
-        }
-        Remove-PSSession $session -ErrorAction SilentlyContinue
-        $session = Wait-ForReboot $bootBefore
-        $rebooted = $true
+        Set-Status @{ State = 'Rebooting'; Step = 'Rebooting after all patches' }
+        Write-Log "All $($patches.Count) patch(es) done - rebooting server."
+        Invoke-Command -Session $session { shutdown.exe /r /t 10 /d p:2:17 /c 'Reboot after patch install (RemoteWinPatcher)' }
+        Remove-PSSession $session -ErrorAction SilentlyContinue; $session = $null
+        $session = Wait-ForReboot $bootTime
+        $rebootCount++; $needReboot = $false
         Write-Log 'Server is back online.' 'OK'
         Set-Status @{ State = 'Running'; Step = 'Verifying after reboot' }
     }
 
     # ---- Verify ------------------------------------------------------------------------------------
+    # Get-HotFix does not list every update, so a Windows update counts as visible when its KB is
+    # listed OR the Windows version (build.UBR) went up. Only when neither is true: NotVisible.
     $after = Get-OsInfo $session
     $versionAfter = "$($after.Build).$($after.UBR)"
-    $missing = @($kbs | Where-Object { -not (Invoke-Command -Session $session { param($id) Get-HotFix -Id $id -ErrorAction SilentlyContinue } -ArgumentList $_) })
+    $ubrBefore = 0; $ubrAfter = 0
+    [void][int]::TryParse([string]$info.UBR, [ref]$ubrBefore); [void][int]::TryParse([string]$after.UBR, [ref]$ubrAfter)
+    $versionUp = ($after.Build -eq $info.Build) -and ($ubrAfter -gt $ubrBefore)
+    $kbFound = @($kbs | Where-Object { Invoke-Command -Session $session { param($id) [bool](Get-HotFix -Id $id -ErrorAction SilentlyContinue) } -ArgumentList $_ })
+    $kbMissing = @($kbs | Where-Object { $_ -notin $kbFound })
 
-    $summary = "$versionBefore -> $versionAfter; " + ($results -join '; ')
-    if ($rebooted) { $summary += '; rebooted' } elseif ($installed -and $Reboot -ne 'Always') { $summary += '; NOT rebooted' }
-    if ($missing) { $summary = "WARNING: $($missing -join ',') not found after install. $summary" }
-    elseif ($installed -eq 0) { $summary = "Nothing installed. $summary" }
-    else { $summary = "OK $summary" }
+    $details = "$versionBefore -> $versionAfter; " + (@($results) -join '; ')
+    if ($rebootCount) { $details += "; rebooted $rebootCount x" }
 
-    Set-Status @{ State = 'Done'; Step = 'Finished'; Version = $versionAfter; PendingReboot = [string]$after.PendingReboot
-                  FreeGB = [string]$after.FreeGB; LastResult = $summary; LastRun = (Get-Date).ToString('s') }
-    Write-Log "Finished: $summary" $(if ($missing) { 'WARN' } else { 'OK' })
+    if ($needReboot) {
+        $finalState = 'NeedsReboot'; $step = 'Installed - the server still needs a reboot'
+        $summary = "INSTALLED, REBOOT NEEDED (reboot option was $Reboot). $details"
+    } elseif ($osInstalled -gt 0 -and -not $versionUp -and $kbFound.Count -eq 0) {
+        $finalState = 'NotVisible'; $step = 'Installed without errors, but not visible on the server'
+        $summary = "NOT VISIBLE: installed without errors, but no KB in Get-HotFix and the version did not change ($versionAfter). Check the server, e.g. DISM /Online /Get-Packages. $details"
+    } elseif ($installed -eq 0) {
+        $finalState = 'Done'; $step = 'Finished - nothing to install'
+        $summary = "Nothing installed. $details"
+    } else {
+        $finalState = 'Done'; $step = 'Finished'
+        $summary = "OK $details"
+        if ($kbMissing.Count -and $versionUp) { $summary += " (version went up; $($kbMissing -join ',') not listed by Get-HotFix)" }
+    }
+
+    Set-Status @{ State = $finalState; Step = $step; Version = $versionAfter; PendingReboot = [string]$after.PendingReboot
+                  FreeGB = [string]$after.FreeGB; LastResult = $summary; LastRun = (Get-Date).ToString('s'); PatchResults = @($results) }
+    Write-Log "Finished ($finalState): $summary" $(if ($finalState -eq 'Done') { 'OK' } else { 'WARN' })
 }
 catch {
     $msg = $_.Exception.Message
     Write-Log $msg 'ERROR'
     if ($Mode -eq 'Patch') {
-        Set-Status @{ State = 'Failed'; Step = $msg; LastResult = "FAILED: $msg"; LastRun = (Get-Date).ToString('s') }
+        $done = if ($results -and $results.Count) { " Results so far: $(@($results) -join '; ')" } else { '' }
+        Set-Status @{ State = 'Failed'; Step = $msg; LastResult = "FAILED: $msg$done"; LastRun = (Get-Date).ToString('s') }
     } elseif ($Mode -eq 'EnableWinRM') {
         Set-Status @{ State = 'NoWinRM'; Step = "Enable WinRM failed: $msg" }
     } else {
