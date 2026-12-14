@@ -117,9 +117,34 @@ Results after a patch run:
 
 ## Several admins at once
 
-- Everyone runs the same tool from the share, and the window refreshes every 3 seconds.
-- Patching a server takes a lock file. If someone else is already patching it, you get "locked by ...".
-- A patch run is a background process on the PC of the person who started it. It keeps running if they close the window, but **not** if that PC is shut down or logged off.
+Yes, it's multi-user, in a simple way: there is no server program, no database and no service. **The file share does all the coordinating.** Everyone opens the same tool from the same share, and the windows work together through small files in it.
+
+### How it works
+
+1. **Shared status.** Each server has one file, `Status\<SERVER>.json`, with its state, step, owner and last result.
+   - Every admin's window reads all these files every 3 seconds, so everyone sees the same list.
+   - Adding a server just creates its file, so it shows up for everyone within 3 seconds.
+2. **Safe writes.** A worker first writes the new status to a temporary file, then swaps it in with one operation. A reader never sees a half-written file.
+3. **Locks, so two admins can't patch the same server.**
+   - When you click **Patch selected**, your window creates `Status\<SERVER>.lock`, but only if it doesn't exist yet. Windows does that "create only if new" check as one step, also on a network share.
+   - If two admins click at the same moment, exactly one gets the lock. The other gets "locked by DOMAIN\user@PC".
+   - The lock is removed when the run ends, also after an error.
+4. **Heartbeat, for runs that die.**
+   - A running worker updates a timestamp in its status file every 10 to 15 seconds.
+   - If that stops for `StaleMinutes` (20 by default), every window shows the server as **Stale**.
+   - Anyone can then use **Release stuck server**.
+5. **Per-run logs.** Each run writes its own log file, so two admins never write to the same file.
+
+### What it's not
+
+- **A run lives on the PC of the admin who started it.** The worker is a background PowerShell process there. Closing the window is fine, but if that PC shuts down or the admin logs off, the run stops and shows as Stale.
+- **Each admin has their own queue.** "Max at once" limits only your own runs. Five admins with a limit of 5 each could patch 25 servers at the same time.
+- **Refresh, not live push.** Changes show within about 3 seconds, not instantly.
+- **Everyone trusts the share.** Anyone with write access can change status files or patches. Restrict write access to `Patches\` (see *Security notes*).
+
+For a handful of admins patching a few dozen servers, this works well and needs nothing extra installed. For runs that survive an admin's PC shutting down, or one shared queue for everyone, you would need a central service, for example a scheduled task or Windows service on one management server that runs the workers.
+
+The technical details are under [Locks and working together](#locks-and-working-together).
 
 ## Settings (`config.json`)
 
