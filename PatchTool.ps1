@@ -117,35 +117,46 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
                 HorizontalGridLinesBrush="#E5E5E5" Background="White" BorderBrush="#D0D0D0" RowHeight="26">
         <DataGrid.ContextMenu>
           <ContextMenu>
+            <MenuItem x:Name="mnuPatchNow" Header="Patch now (don't wait for a free slot)..."/>
+            <Separator/>
             <MenuItem x:Name="mnuCred" Header="Use other credentials..."/>
             <MenuItem x:Name="mnuForget" Header="Use my own account again"/>
             <Separator/>
             <MenuItem x:Name="mnuCopy" Header="Copy server names"/>
+            <Separator/>
+            <MenuItem x:Name="mnuReboot" Header="Reboot..."/>
+            <MenuItem x:Name="mnuRetry" Header="Reboot and retry..."/>
           </ContextMenu>
         </DataGrid.ContextMenu>
         <DataGrid.RowStyle>
           <Style TargetType="DataGridRow">
             <Style.Triggers>
-              <!-- Soft colours only; states that need nothing stay white -->
-              <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#C75C5C"/><Setter Property="Foreground" Value="White"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#DCEBFA"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Running"><Setter Property="Background" Value="#FFE8CC"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Rebooting"><Setter Property="Background" Value="#FFE8CC"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Done"><Setter Property="Background" Value="#E1F3E3"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Failed"><Setter Property="Background" Value="#FBE3E3"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Stale"><Setter Property="Background" Value="#FBE3E3"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NoAccess"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NoWinRM"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NotVisible"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NeedsReboot"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Running"><Setter Property="Background" Value="#FFF4CE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Rebooting"><Setter Property="Background" Value="#FFE7B8"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Detecting"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Enabling"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NoAccess"><Setter Property="Background" Value="#F8C9DC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NoWinRM"><Setter Property="Background" Value="#FDDDBF"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#E8D9F2"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#E6F0FF"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Done"><Setter Property="Background" Value="#E3F4E5"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NotVisible"><Setter Property="Background" Value="#F7E98E"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NeedsReboot"><Setter Property="Background" Value="#CFE8F7"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Failed"><Setter Property="Background" Value="#FBE0DE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Stale"><Setter Property="Background" Value="#F6C9C4"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NotSupported"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Cancelled"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Released"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
             </Style.Triggers>
           </Style>
         </DataGrid.RowStyle>
         <DataGrid.Columns>
           <DataGridTextColumn Header="Server" Binding="{Binding Server}" Width="130" FontWeight="SemiBold"/>
           <DataGridTextColumn Header="OS" Binding="{Binding OS}" Width="155"/>
+          <DataGridTextColumn Header="Account" Binding="{Binding Account}" Width="125"/>
           <DataGridTextColumn Header="Version" Binding="{Binding Version}" Width="95"/>
           <DataGridTextColumn Header="State" Binding="{Binding State}" Width="90"/>
+          <DataGridTextColumn Header="Reboot needed" Binding="{Binding RebootNeeded}" Width="100"/>
           <DataGridTextColumn Header="Current step" Binding="{Binding Step}" Width="2*">
             <DataGridTextColumn.ElementStyle>
               <Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding Step}"/></Style>
@@ -191,13 +202,13 @@ $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader
 $ui = @{}
 foreach ($n in 'lblRoot', 'lblUser', 'txtAdd', 'btnAdd', 'btnImport', 'btnPatch', 'cmbReboot', 'txtMax', 'btnDetect', 'btnWinRM',
                'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'btnExampleParams', 'btnProblems', 'btnHelp', 'cmbLogs',
-               'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary', 'mnuCred', 'mnuForget', 'mnuCopy') {
+               'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary', 'mnuPatchNow', 'mnuCred', 'mnuForget', 'mnuCopy', 'mnuReboot', 'mnuRetry') {
     $ui[$n] = $window.FindName($n)
 }
 
 # ---- Data behind the grid --------------------------------------------------------------------------
 $table = New-Object System.Data.DataTable 'Servers'
-foreach ($c in 'Server', 'OS', 'Version', 'State', 'Step', 'LastResult', 'Owner', 'Updated') { [void]$table.Columns.Add($c, [string]) }
+foreach ($c in 'Server', 'Account', 'OS', 'Version', 'State', 'RebootNeeded', 'Step', 'LastResult', 'Owner', 'Updated') { [void]$table.Columns.Add($c, [string]) }
 $table.PrimaryKey = @($table.Columns['Server'])
 $table.DefaultView.Sort = 'Server ASC'
 $ui.grid.ItemsSource = $table.DefaultView
@@ -205,8 +216,10 @@ $ui.grid.ItemsSource = $table.DefaultView
 $script:Queue = New-Object System.Collections.ArrayList     # items: Server, Mode (Patch/Detect), Reboot
 $script:Workers = @{}                                      # server -> @{ Process; Mode }
 $script:StatusCache = @{}
+$script:BusyInfo = @{}          # server -> is Windows itself still working on updates (Status\<SERVER>.busy)
+$script:BusyChecks = @{}        # server -> background check of that; apart from Workers, so it never blocks a server
 $script:Credentials = @{}       # server -> other credentials; only in memory, gone when the window closes
-$script:CredTrial = $null       # other credentials being tried on one server before they are used on more
+$script:CredTrials = New-Object System.Collections.ArrayList   # credentials being tried on one server before they are used on more; one entry per group
 $script:LastQueueHeartbeat = Get-Date
 $script:LibraryRefreshed = [datetime]::MinValue
 $script:LogShown = @{ Server = ''; File = ''; Length = -1; Count = -1 }
@@ -214,8 +227,8 @@ $script:LogPicked = $false      # the user picked an older log file in the list
 $script:Updating = $false       # the code is filling the log list (ignore its change events)
 
 # ---- Helpers ---------------------------------------------------------------------------------------
-function Show-Message([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information') {
-    [System.Windows.MessageBox]::Show($window, $Text, 'RemoteWinPatcher', $Buttons, $Icon)
+function Show-Message([string]$Text, [string]$Buttons = 'OK', [string]$Icon = 'Information', [string]$Default = 'None') {
+    [System.Windows.MessageBox]::Show($window, $Text, 'RemoteWinPatcher', $Buttons, $Icon, $Default)
 }
 
 function Invoke-Safe([scriptblock]$Action) {
@@ -242,10 +255,11 @@ function Format-Time([string]$Value) {
     if ($t.Date -eq (Get-Date).Date) { $t.ToString('HH:mm:ss') } else { $t.ToString('dd-MM HH:mm') }
 }
 
-function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequired', [string]$LogFile) {
+function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequired', [string]$LogFile, [bool]$RebootFirst) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
                  '-File', "`"$workerScript`"", '-Root', "`"$Root`"", '-Server', $Server, '-Mode', $Mode, '-Reboot', $Reboot)
-    if ($Mode -eq 'Patch') { $argList += '-LockTaken' }
+    if ($Mode -in $LockModes) { $argList += '-LockTaken' }
+    if ($RebootFirst) { $argList += '-RebootFirst' }
     if ($LogFile) { $argList += @('-LogFile', "`"$LogFile`"") }
     # Other credentials go to the worker through its environment, with the password encrypted by Windows (DPAPI)
     $cred = $script:Credentials[$Server]
@@ -253,29 +267,36 @@ function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequi
     try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru }
     finally { $env:RWP_CREDENTIAL = $null }
     $null = $p.Handle        # keeps the exit code readable after the process ends
-    $script:Workers[$Server] = @{ Process = $p; Mode = $Mode; LogFile = $LogFile }
+    $list = if ($Mode -eq 'BusyCheck') { $script:BusyChecks } else { $script:Workers }
+    $list[$Server] = @{ Process = $p; Mode = $Mode; LogFile = $LogFile }
 }
 
 # ---- Other credentials -----------------------------------------------------------------------------
 # They are tried on ONE server first. A wrong password tried on many servers at once could lock the account.
 function Start-CredentialTrial([string[]]$Servers, $Credential) {
+    foreach ($t in @($script:CredTrials)) { $t.Left = @($t.Left | Where-Object { $_ -notin $Servers }) }    # entered again: the newest wins
     $left = @($Servers)
     while ($left.Count) {
         $first = $left[0]; $left = @($left | Select-Object -Skip 1)
         if ((Test-MineBusy $first) -or (Test-ServerLock $Root $first)) { continue }
         $script:Credentials[$first] = $Credential
-        $script:CredTrial = @{ Current = $first; Left = $left; Credential = $Credential }
+        [void]$script:CredTrials.Add(@{ Current = $first; Left = $left; Credential = $Credential })
         Request-Detect $first | Out-Null
         return
     }
-    $script:CredTrial = $null
 }
 
 # When the trial server is done: use the credentials on the other servers, or ask first when they were refused
 function Update-CredentialTrial {
-    $t = $script:CredTrial
-    if (-not $t -or (Test-MineBusy $t.Current)) { return }
-    $script:CredTrial = $null
+    foreach ($t in @($script:CredTrials)) {
+        # Still there? A question to the user lets the timer run this function again meanwhile.
+        if (-not $script:CredTrials.Contains($t) -or (Test-MineBusy $t.Current)) { continue }
+        $script:CredTrials.Remove($t)
+        Complete-CredentialTrial $t
+    }
+}
+
+function Complete-CredentialTrial($t) {
     $s = Read-ServerStatus $Root $t.Current
     $state = if ($s) { [string]$s.State } else { 'Cancelled' }
     if ($state -eq 'NoAccess') { $script:Credentials.Remove($t.Current) }
@@ -340,7 +361,7 @@ function Invoke-QueueStep {
             # The worker died without writing its final state
             Update-ServerStatus $Root $srv @{ State = 'Failed'; Step = "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))"; LastResult = 'FAILED: worker stopped' }
             Write-PatchLog $Root $srv "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))" 'ERROR' -LogFile $w.LogFile
-            if ($w.Mode -eq 'Patch') { Remove-ServerLock $Root $srv }
+            if ($w.Mode -in $LockModes) { Remove-ServerLock $Root $srv }
         }
     }
 
@@ -348,16 +369,17 @@ function Invoke-QueueStep {
 
     $max = 0
     if (-not [int]::TryParse($ui.txtMax.Text, [ref]$max) -or $max -lt 1) { $max = 1 }
-    foreach ($item in @($script:Queue)) {
-        $limit = if ($item.Mode -eq 'Patch') { $max } else { [int]$cfg.DetectParallel }
-        # Patch runs share one limit; checks (Detect / EnableWinRM) share another
-        $busy = @($script:Workers.Values | Where-Object { ($_.Mode -eq 'Patch') -eq ($item.Mode -eq 'Patch') }).Count
-        if ($busy -ge $limit) { continue }
+    # "Patch now" servers go first and don't wait for a free slot. They do count, so ordinary ones wait a bit longer.
+    foreach ($item in @($script:Queue | Where-Object { $_.Priority }) + @($script:Queue | Where-Object { -not $_.Priority })) {
+        $limit = if ($item.Mode -in $LockModes) { $max } else { [int]$cfg.DetectParallel }
+        # Patch runs and reboots share one limit; checks (Detect / EnableWinRM) share another
+        $busy = @($script:Workers.Values | Where-Object { ($_.Mode -in $LockModes) -eq ($item.Mode -in $LockModes) }).Count
+        if ($busy -ge $limit -and -not $item.Priority) { continue }
         $script:Queue.Remove($item)
-        if ($item.Mode -eq 'Patch') {
+        if ($item.Mode -in $LockModes) {
             Update-ServerStatus $Root $item.Server @{ State = 'Running'; Step = 'Starting'; Owner = $me; Heartbeat = (Get-Now) }
         }
-        Start-Worker $item.Server $item.Mode $item.Reboot $item.LogFile
+        Start-Worker $item.Server $item.Mode $item.Reboot $item.LogFile ([bool]$item.RebootFirst)
     }
 
     # Keep queued servers "alive" so others don't see them as stale
@@ -367,18 +389,49 @@ function Invoke-QueueStep {
     }
 }
 
+# Servers you patched or rebooted: look every 3 minutes if Windows itself is still working on updates, until it
+# has been quiet for a while (WatchUntil). Uses the same limit as the other checks (DetectParallel).
+function Start-BusyChecks {
+    foreach ($srv in @($script:BusyChecks.Keys)) { if ($script:BusyChecks[$srv].Process.HasExited) { $script:BusyChecks[$srv].Process = $null } }
+    foreach ($srv in @($script:BusyInfo.Keys)) {
+        $b = $script:BusyInfo[$srv]; $s = $script:StatusCache[$srv]; $now = Get-Date
+        if ($b.Owner -ne $me -or [datetime]$b.WatchUntil -lt $now -or ($now - [datetime]$b.Checked).TotalMinutes -lt 3) { continue }
+        if (-not $s -or $s.State -in $ActiveStates -or (Test-MineBusy $srv) -or (Test-ServerLock $Root $srv)) { continue }
+        $last = $script:BusyChecks[$srv]
+        if ($last -and ($last.Process -or ($now - $last.Started).TotalMinutes -lt 3)) { continue }
+        if (@($script:BusyChecks.Values | Where-Object { $_.Process }).Count -ge [int]$cfg.DetectParallel) { break }
+        Start-Worker $srv 'BusyCheck'
+        $script:BusyChecks[$srv].Started = $now
+    }
+}
+
+function Test-NeedsReboot($s) { $s -and ($s.PendingReboot -eq 'True' -or $s.State -eq 'NeedsReboot') }
+
 # ---- Refresh the grid from the shared status files --------------------------------------------------
 function Update-Grid {
     $seen = @{}
     $counts = @{}
+    $script:BusyInfo = @{}
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Root 'Status') -Filter '*.busy' -File -ErrorAction SilentlyContinue)) {
+        $b = Read-BusyInfo $Root $f.BaseName
+        if ($b -and $b.Checked -and $b.WatchUntil) { $script:BusyInfo[$f.BaseName] = $b }
+    }
     foreach ($s in @(Get-AllServerStatus $Root)) {
         $srv = [string]$s.Server
         $seen[$srv] = $true
         $script:StatusCache[$srv] = $s
         $state = if (Test-Stale $s) { 'Stale' } else { [string]$s.State }
         $counts[$state] = 1 + [int]$counts[$state]
+        $step = [string]$s.Step
+        if ($state -notin $ActiveStates -and $script:BusyInfo[$srv].Busy) {
+            $step = "Windows still busy with updates ($($script:BusyInfo[$srv].Program), $(Format-Time $script:BusyInfo[$srv].Checked)) - $step"
+            $counts['WindowsBusy'] = 1 + [int]$counts['WindowsBusy']
+        }
+        $needs = Test-NeedsReboot $s
+        if ($needs) { $counts['RebootNeeded'] = 1 + [int]$counts['RebootNeeded'] }
         $owner = if ($s.Owner) { (([string]$s.Owner) -split '@')[0] -replace '^.*\\', '' } else { '' }
-        $values = @{ OS = $s.OS; Version = $s.Version; State = $state; Step = $s.Step; LastResult = $s.LastResult
+        $values = @{ Account = $(if ($script:Credentials.ContainsKey($srv)) { $script:Credentials[$srv].UserName } else { '(logged-on user)' })
+                     OS = $s.OS; Version = $s.Version; State = $state; RebootNeeded = $(if ($needs) { 'Yes' } else { '' }); Step = $step; LastResult = $s.LastResult
                      Owner = $owner; Updated = (Format-Time $s.LastUpdate) }
         $row = $table.Rows.Find($srv)
         if (-not $row) {
@@ -394,8 +447,10 @@ function Update-Grid {
 
     $parts = @("$($seen.Count) servers")
     foreach ($k in 'Running', 'Rebooting', 'Queued', 'Done', 'NotVisible', 'NeedsReboot', 'Failed', 'Stale', 'NoAccess', 'NoWinRM', 'Unreachable') { if ($counts[$k]) { $parts += "$k`: $($counts[$k])" } }
-    $myPatch = @($script:Workers.Values | Where-Object { $_.Mode -eq 'Patch' }).Count
-    $myQueue = @($script:Queue | Where-Object { $_.Mode -eq 'Patch' }).Count
+    if ($counts['RebootNeeded']) { $parts += "Reboot needed: $($counts['RebootNeeded'])" }
+    if ($counts['WindowsBusy']) { $parts += "Windows still busy: $($counts['WindowsBusy'])" }
+    $myPatch = @($script:Workers.Values | Where-Object { $_.Mode -in $LockModes }).Count
+    $myQueue = @($script:Queue | Where-Object { $_.Mode -in $LockModes }).Count
     $parts += "Yours: $myPatch running, $myQueue waiting"
     $ui.txtStatusBar.Text = ($parts -join '   |   ') + "   |   refreshed $(Get-Date -Format HH:mm:ss)"
 }
@@ -442,18 +497,21 @@ function Get-PatchSwitchText($PatchFile) {
     try {
         $params = Read-PatchParams $PatchFile
         $c = Get-PatchCommand $PatchFile (Join-Path $cfg.RemoteFolder $PatchFile.Name) $params
+        $only = if ($params -and $params.PSObject.Properties['OnlyIf']) { "   only if: $($params.OnlyIf.File)$($params.OnlyIf.Program) $($params.OnlyIf.MinVersion)".TrimEnd() } else { '' }
         $check = if ($params -and $params.PSObject.Properties['Verify']) { "   check: $($params.Verify.File)$($params.Verify.Program) $($params.Verify.MinVersion)".TrimEnd() }
                  elseif ($PatchFile.Extension -in '.exe', '.msi') { '   no check after install' } else { '' }
-        "$($c.Switches)   [$($c.Source)]$check"
+        "$($c.Switches)   [$($c.Source)]$only$check"
     } catch { "!! $($_.Exception.Message)" }
 }
 
 function Update-Library {
     $sb = New-Object System.Text.StringBuilder
-    foreach ($build in $OsMap.Keys) {
-        $os = $OsMap[$build]
-        $files = @(Get-PatchSet $Root $os.Folder)
-        [void]$sb.AppendLine(('{0}   (Patches\{1})' -f $os.Name, $os.Folder))
+    $sections = [ordered]@{}
+    foreach ($os in $OsMap.Values) { $sections[$os.Folder] = $os.Name }
+    $sections[$GenericFolder] = 'All servers, after the OS patches'
+    foreach ($folder in $sections.Keys) {
+        $files = @(Get-FolderPatches $Root $folder)
+        [void]$sb.AppendLine(('{0}   (Patches\{1})' -f $sections[$folder], $folder))
         if (-not $files.Count) { [void]$sb.AppendLine('   - no patches -') }
         $i = 0
         foreach ($f in $files) {
@@ -544,7 +602,8 @@ $ui.btnDetect.Add_Click({ Invoke-Safe {
     if ($skipped) { Show-Message ("Not detected:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
 } })
 
-$ui.btnPatch.Add_Click({ Invoke-Safe {
+# $Now = "Patch now": start at once, also when all slots are taken
+function Request-Patch([bool]$Now) {
     $sel = Get-SelectedServers
     if (-not $sel) { Show-Message 'Select one or more servers first.' | Out-Null; return }
     $reboot = [string]$ui.cmbReboot.Text
@@ -564,14 +623,15 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
         $osName = ($OsMap.Values | Where-Object { $_.Folder -eq $folder } | Select-Object -First 1).Name
         $lines += "$osName (Patches\$folder): $($byFolder[$folder] -join ', ')"
         $files = @(Get-PatchSet $Root $folder)
-        if (-not $files.Count) { $lines += '   NO PATCHES in this folder - these servers will fail' }
+        if (-not $files.Count) { $lines += '   NO PATCHES in this folder or in Patches\$GenericFolder - these servers will fail' }
         $i = 0
         foreach ($f in $files) {
             $i++
             $problem = Test-PatchReady $f
-            if ($problem) { $blocked = $true; $lines += "   $i. $($f.Name)   !! $problem" }
-            else { $lines += "   $i. $($f.Name)   $(Get-PatchSwitchText $f)" }
+            if ($problem) { $blocked = $true; $lines += "   $i. $(Get-PatchLabel $f)   !! $problem" }
+            else { $lines += "   $i. $(Get-PatchLabel $f)   $(Get-PatchSwitchText $f)" }
         }
+        foreach ($n in @(Get-DuplicatePatches $files)) { $blocked = $true; $lines += "   !! $n is in both Patches\$folder and Patches\$GenericFolder; keep one of them" }
         $lines += ''
     }
     $other = @($sel | Where-Object { $script:Credentials.ContainsKey($_) } | ForEach-Object { "$_ ($($script:Credentials[$_].UserName))" })
@@ -582,34 +642,50 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
         if (-not $why) { $why = [string]$script:StatusCache[$srv].NeverReboot }
         if ($why) { "   $srv ($why)" }
     })
+    $first = @($sel | Where-Object { (Test-NeedsReboot $script:StatusCache[$_]) -and -not $never[(Get-ShortName $_)] -and -not $script:StatusCache[$_].NeverReboot })
+    if ($first -and $reboot -ne 'Never') { $lines += "REBOOTED FIRST, because they still need a reboot: $($first -join ', ')" }
+    elseif ($first) { $lines += "Still need a reboot, but not rebooted because you chose Never: $($first -join ', ')" }
     if ($protected) { $lines += "NOT REBOOTED, whatever you choose:"; $lines += $protected }
     $note = if ($blocked) { "`n!! A patch has a problem: those servers will stop before installing anything." } else { '' }
-    $answer = Show-Message ("Patch {0} server(s)?   Reboot: {1} (once, after all patches of a server)`n`n{2}{3}" -f $sel.Count, $reboot, ($lines -join "`n").TrimEnd(), $note) 'YesNo' 'Question'
+    $nowText = if ($Now) { " NOW$(if ($sel.Count -gt 1) { ' - all at the same time' }), without waiting for a free slot" } else { '' }
+    $answer = Show-Message ("Patch {0} server(s){4}?   Reboot: {1} (once, after all patches of a server)`n`n{2}{3}" -f $sel.Count, $reboot, ($lines -join "`n").TrimEnd(), $note, $nowText) 'YesNo' 'Question'
     if ([string]$answer -ne 'Yes') { return }
 
     $skipped = @()
     foreach ($srv in $sel) {
         $s = $script:StatusCache[$srv]
+        # Already waiting in this window's queue: no need to wait any longer
+        $waiting = if ($Now) { $script:Queue | Where-Object { $_.Server -eq $srv -and $_.Mode -eq 'Patch' -and -not $_.RebootFirst } | Select-Object -First 1 }
+        if ($waiting) {
+            $waiting.Priority = $true; $waiting.Reboot = $reboot
+            Write-PatchLog $Root $srv "Patch now chosen by $me (reboot: $reboot)" -LogFile $waiting.LogFile
+            continue
+        }
         if (Test-MineBusy $srv) { $skipped += "$srv (already busy in your tool)"; continue }
         if ($s -and $s.State -eq 'NotSupported') { $skipped += "$srv (OS not supported)"; continue }
         if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step)) - use Detect OS to check again, or right-click for other credentials"; continue }
         if (-not (New-ServerLock $Root $srv)) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
-        Update-ServerStatus $Root $srv @{ State = 'Queued'; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
+        $before = if ($s -and $s.State -notin $ActiveStates) { [string]$s.State } else { '' }
+        Update-ServerStatus $Root $srv @{ State = 'Queued'; StateBefore = $before; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
         $runLog = New-RunLogFile $Root $srv          # this run's own log file; the worker continues in it
-        Write-PatchLog $Root $srv "Queued for patching by $me (reboot: $reboot)" -LogFile $runLog
-        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot; LogFile = $runLog })
+        Write-PatchLog $Root $srv "$(if ($Now) { 'Patch now requested' } else { 'Queued for patching' }) by $me (reboot: $reboot)" -LogFile $runLog
+        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot; LogFile = $runLog; Priority = $Now })
     }
     Invoke-QueueStep; Update-Grid
     if ($skipped) { Show-Message ("Not queued:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
-} })
+}
+$ui.btnPatch.Add_Click({ Invoke-Safe { Request-Patch $false } })
+$ui.mnuPatchNow.Add_Click({ Invoke-Safe { Request-Patch $true } })
 
 function Stop-QueuedItems([string[]]$Servers) {
     $n = 0
     foreach ($item in @($script:Queue)) {
         if ($Servers -and $item.Server -notin $Servers) { continue }
         $script:Queue.Remove($item)
-        if ($item.Mode -eq 'Patch') { Remove-ServerLock $Root $item.Server }
-        Update-ServerStatus $Root $item.Server @{ State = 'Cancelled'; Step = "Cancelled by $env:USERNAME before it started" }
+        if ($item.Mode -in $LockModes) { Remove-ServerLock $Root $item.Server }
+        # A cancelled reboot changes nothing, so the server keeps the state it had (such as NeedsReboot)
+        $state = if ($item.StateBefore) { $item.StateBefore } else { 'Cancelled' }
+        Update-ServerStatus $Root $item.Server @{ State = $state; Step = "$(if ($item.StateBefore) { 'Reboot cancelled' } else { 'Cancelled' }) by $env:USERNAME before it started" }
         Write-PatchLog $Root $item.Server "$($item.Mode) cancelled by $me before it started" -LogFile $item.LogFile
         $n++
     }
@@ -660,6 +736,7 @@ $ui.btnRemove.Add_Click({ Invoke-Safe {
         if ([string]$answer -eq 'Yes') {
             foreach ($srv in $targets) {
                 Remove-Item -LiteralPath (Get-StatusFile $Root $srv) -Force -ErrorAction SilentlyContinue
+                Remove-BusyInfo $Root $srv
                 $script:Credentials.Remove($srv)
                 Write-PatchLog $Root $srv "Removed from the list by $me"
             }
@@ -684,7 +761,6 @@ $ui.grid.Add_ContextMenuOpening({
     $ui.mnuForget.IsEnabled = @($sel | Where-Object { $script:Credentials.ContainsKey($_) }).Count -gt 0
 })
 $ui.mnuCred.Add_Click({ Invoke-Safe {
-    if ($script:CredTrial) { Show-Message "Still checking other credentials on $($script:CredTrial.Current). Try again in a moment." | Out-Null; return }
     $sel = @(Get-SelectedServers)
     $free = @($sel | Where-Object { -not (Test-MineBusy $_) -and -not (Test-ServerLock $Root $_) })
     if (-not $free.Count) { Show-Message 'The selected servers are busy. Try again when they are finished.' | Out-Null; return }
@@ -705,6 +781,50 @@ $ui.mnuForget.Add_Click({ Invoke-Safe {
     Invoke-QueueStep; Update-Grid
     if ($skipped) { Show-Message ("Not changed:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
 } })
+# "Reboot..." only reboots; "Reboot and retry..." installs the patches again after the reboot
+function Request-Reboot([bool]$Retry) {
+    $reboot = [string]$ui.cmbReboot.Text
+    $never = Get-ProtectedServers $Root (Get-ToolConfig $Root)
+    $targets = @(); $skipped = @(); $folders = [ordered]@{}
+    foreach ($srv in @(Get-SelectedServers)) {
+        $s = Read-ServerStatus $Root $srv
+        $why = [string]$never[(Get-ShortName $srv)]
+        if (-not $why -and $s) { $why = [string]$s.NeverReboot }
+        if ($why) { $skipped += "$srv (never rebooted by the tool: $why)" }
+        elseif (Test-MineBusy $srv) { $skipped += "$srv (busy in your tool)" }
+        elseif (Test-ServerLock $Root $srv) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))" }
+        elseif ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State) - use Detect OS to check again)" }
+        elseif ($Retry -and -not ($s -and $s.PatchFolder)) { $skipped += "$srv (OS not supported or not detected yet)" }
+        elseif ($Retry -and -not @(Get-PatchSet $Root $s.PatchFolder).Count) { $skipped += "$srv (no patches in Patches\$($s.PatchFolder) or Patches\$GenericFolder)" }
+        else { $targets += $srv; if ($Retry) { $folders[[string]$s.PatchFolder] = 1 } }
+    }
+    $skipText = if ($skipped) { "`n`nNOT rebooted:`n   " + ($skipped -join "`n   ") } else { '' }
+    if (-not $targets) { if ($skipped) { Show-Message $skipText.Trim() 'OK' 'Warning' | Out-Null }; return }
+    $max = 0; if (-not [int]::TryParse($ui.txtMax.Text, [ref]$max) -or $max -lt 1) { $max = 1 }
+    $retryText = if ($Retry) {
+        "`n`nAfter the reboot these patches are installed again (reboot afterwards: $reboot). Windows updates that are already there are skipped; .exe and .msi patches run again.`n" +
+        ((@($folders.Keys) | ForEach-Object { "   Patches\${_}: " + ((Get-PatchSet $Root $_ | ForEach-Object { Get-PatchLabel $_ }) -join ', ') }) -join "`n")
+    } else { '' }
+    $busyNow = @($targets | Where-Object { $script:BusyInfo[$_].Busy })
+    if ($busyNow) { $retryText += "`n`nWindows is still busy with updates on: $($busyNow -join ', '). The tool waits for it first, at most $($cfg.WindowsBusyMinutes) minutes." }
+    $answer = Show-Message ("REBOOT {0} server(s) now$(if ($Retry) { ' and patch them again' })?`n`n{1}{4}`n`nAnyone logged on is logged off after 10 seconds, and unsaved work is lost. At most {2} at the same time (Max at once).{3}" -f $targets.Count, ($targets -join ', '), $max, $skipText, $retryText) 'YesNo' 'Warning' 'No'
+    if ([string]$answer -ne 'Yes') { return }
+    $failed = @()
+    foreach ($srv in $targets) {
+        if (-not (New-ServerLock $Root $srv)) { $failed += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
+        $s = Read-ServerStatus $Root $srv
+        $before = if ($s -and $s.State -notin $ActiveStates) { [string]$s.State } else { 'Ready' }
+        Update-ServerStatus $Root $srv @{ State = 'Queued'; StateBefore = $before; Step = 'Waiting to reboot'; Owner = $me; Heartbeat = (Get-Now) }
+        $runLog = New-RunLogFile $Root $srv
+        Write-PatchLog $Root $srv "$(if ($Retry) { 'Reboot and retry' } else { 'Reboot' }) requested by $me" -LogFile $runLog
+        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; LogFile = $runLog; StateBefore = $before; RebootFirst = $Retry
+                                                             Mode = $(if ($Retry) { 'Patch' } else { 'Reboot' }); Reboot = $(if ($Retry) { $reboot } else { 'Never' }) })
+    }
+    Invoke-QueueStep; Update-Grid
+    if ($failed) { Show-Message ("Not rebooted:`n" + ($failed -join "`n")) 'OK' 'Warning' | Out-Null }
+}
+$ui.mnuReboot.Add_Click({ Invoke-Safe { Request-Reboot $false } })
+$ui.mnuRetry.Add_Click({ Invoke-Safe { Request-Reboot $true } })
 $ui.mnuCopy.Add_Click({ Invoke-Safe { [System.Windows.Clipboard]::SetDataObject((@(Get-SelectedServers) -join "`r`n"), $true) } })
 
 $ui.grid.Add_SelectionChanged({ try { Update-LogPanel -Force } catch { } })
@@ -716,7 +836,7 @@ $ui.cmbLogs.Add_SelectionChanged({
 
 $ui.btnExampleParams.Add_Click({ Invoke-Safe {
     $created = @(New-ExampleParamsFiles $Root)
-    $existing = @($OsMap.Values | ForEach-Object { "Patches\$($_.Folder)" } | Where-Object { $p = $_; -not ($created | Where-Object { $_ -like "*\$p\*" }) })
+    $existing = @($PatchFolders | ForEach-Object { "Patches\$_" } | Where-Object { $p = $_; -not ($created | Where-Object { $_ -like "*\$p\*" }) })
     $msg = if ($created) { "Created $ExampleParamsName in:`n" + (($created | ForEach-Object { '  ' + (Split-Path (Split-Path $_ -Parent) -Leaf) }) -join "`n") } else { 'Nothing created.' }
     if ($existing) { $msg += "`n`nAlready there (not changed):`n" + (($existing | ForEach-Object { "  $_" }) -join "`n") }
     $msg += "`n`nTo use it: copy it next to a patch and rename it to the patch's name with .json (agent.exe -> agent.json), then edit the Arguments."
@@ -801,6 +921,7 @@ RemoteWinPatcher - quick help
    Patches\2019   Windows Server 2019 (build 17763)
    Patches\2022   Windows Server 2022 (build 20348)
    Patches\2025   Windows Server 2025 (build 26100)
+   Patches\Generic   every server, whatever its OS (.NET, SQL Server, agents); installed after the OS patches
    Supported: .msu .cab .msi .exe. Several files in one folder are installed in NAME order,
    e.g.  01-checkpoint-kb5043080.msu, 02-december-kb5048667.msu, 03-agent.exe
    Use leading zeros (01, 02 ... 10): name order is text order, so 10-x sorts before 2-x.
@@ -813,6 +934,8 @@ RemoteWinPatcher - quick help
    Select them, right-click, "Use other credentials...". They are checked with that account, and
    Patch selected and Enable WinRM use it too, until you close the window. The password is not
    saved or logged. With several servers it is tried on one first, so a typo can't lock the account.
+   Different servers can use different accounts: do this once per group. The Account column shows
+   which account each server uses in your window.
 
    Or run the whole tool with another account:
    "Access problems..." lists every server that was unreachable or refused the account.
@@ -823,6 +946,28 @@ RemoteWinPatcher - quick help
    Select servers, choose Reboot (IfRequired / Always / Never), click "Patch selected".
    The confirmation shows every patch with the switches it will get.
    Per server: all patches are installed one after the other, then ONE reboot at the end.
+
+   "REBOOT NEEDED" column = Yes
+   Windows, or a patch from an earlier run, still waits for a reboot. Right-click, "Reboot...", or just patch:
+   such a server is rebooted first and then patched, without an extra question. Not with reboot option Never.
+
+   PATCH NOW, FOR AN URGENT SERVER
+   Right-click, "Patch now (don't wait for a free slot)...". It starts at once, also when "Max at once" is
+   reached or when the server was already waiting. Nothing that is running is stopped for it.
+   With several servers selected, they all start at the same time.
+
+   REBOOT, OR REBOOT AND RETRY
+   Select one or more servers and right-click.
+     "Reboot..."            only reboots. Handy for servers that show NeedsReboot.
+     "Reboot and retry..."  reboots, then installs the patches again. Handy after a failed patch.
+   It asks first, waits until each server is back, and reboots at most "Max at once" at the same time.
+
+   "WINDOWS STILL BUSY WITH UPDATES" in the Current step column
+   TiWorker: Windows itself is still working: often cleaning up, sometimes installing something else.
+   wusa:     an .msu patch is being installed, by this tool or by someone else.
+   Better not reboot yet. The time shows the last check; the tool looks again every
+   3 minutes while your window is open. "Reboot..." and "Reboot and retry..." wait for it first,
+   up to 30 minutes (WindowsBusyMinutes in config.json). If it takes longer, the server is not rebooted.
 
    NEVER REBOOTED BY THE TOOL, whatever you choose: the computer the tool runs on, the server that
    holds its shared folder, every computer the tool was started on, and names you add in config.json:
@@ -868,6 +1013,14 @@ PARAMETER FILE (optional, for any patch)
    Verify            optional  what must be there afterwards: a Program (installed programs list, * allowed)
                                or a File, with an optional MinVersion
 
+   OnlyIf            optional  install only on servers that have this Program or File; others skip the patch
+
+   Example for a SQL Server 2019 update in Patches\Generic, so servers without SQL Server 2019 skip it:
+   {
+       "Arguments": "/quiet /IAcceptSQLServerLicenseTerms /Action=Patch /AllInstances",
+       "OnlyIf": { "Program": "Microsoft SQL Server 2019 (64-bit)" }
+   }
+
    Without Verify, an .exe or .msi that reports success is shown as "not verified". Example:
    {
        "Arguments": "/S /norestart",
@@ -909,6 +1062,7 @@ $timer.Add_Tick({
     try {
         Invoke-QueueStep
         Update-Grid
+        Start-BusyChecks
         Update-LogPanel
         if (((Get-Date) - $script:LibraryRefreshed).TotalSeconds -ge 30) { Update-Library }
     } catch {
@@ -918,13 +1072,13 @@ $timer.Add_Tick({
 
 $window.Add_Closing({
     try {
-        $queued = @($script:Queue | Where-Object { $_.Mode -eq 'Patch' }).Count
-        $running = @($script:Workers.Values | Where-Object { $_.Mode -eq 'Patch' -and -not $_.Process.HasExited }).Count
+        $queued = @($script:Queue | Where-Object { $_.Mode -in $LockModes }).Count
+        $running = @($script:Workers.Values | Where-Object { $_.Mode -in $LockModes -and -not $_.Process.HasExited }).Count
         if ($queued) {
-            $answer = Show-Message ("{0} server(s) are still waiting in your queue and will be cancelled.`n{1} patch run(s) already started keep running in the background.`n`nClose anyway?" -f $queued, $running) 'YesNo' 'Warning'
+            $answer = Show-Message ("{0} server(s) are still waiting in your queue and will be cancelled.`n{1} run(s) already started keep running in the background.`n`nClose anyway?" -f $queued, $running) 'YesNo' 'Warning'
             if ([string]$answer -ne 'Yes') { $_.Cancel = $true; return }
         } elseif ($running) {
-            Show-Message "$running patch run(s) keep running in the background. Open the tool again any time to follow them." | Out-Null
+            Show-Message "$running run(s) keep running in the background. Open the tool again any time to follow them." | Out-Null
         }
         Stop-QueuedItems $null | Out-Null
     } catch { }

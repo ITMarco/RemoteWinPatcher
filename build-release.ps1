@@ -21,6 +21,8 @@ foreach ($os in '2019', '2022', '2025') {
     New-Item -ItemType Directory -Path (Join-Path $stage "Patches\$os") -Force | Out-Null
     Set-Content -Path (Join-Path $stage "Patches\$os\PUT-SERVER-$os-PATCHES-HERE.txt") -Value "Put the .msu / .cab / .msi / .exe files for Windows Server $os in this folder. They are installed in name order. Optional: <patch name>.json with parameters - see exampleparams.json."
 }
+New-Item -ItemType Directory -Path (Join-Path $stage "Patches\$GenericFolder") -Force | Out-Null
+Set-Content -Path (Join-Path $stage "Patches\$GenericFolder\PUT-PATCHES-FOR-ALL-SERVERS-HERE.txt") -Value 'Put the .msu / .cab / .msi / .exe files that every server gets in this folder, whatever its OS. They are installed in name order, after the OS patches. Optional: <patch name>.json with parameters - see exampleparams.json. Use OnlyIf in it for patches that only some servers need, such as SQL Server updates.'
 [void](New-ExampleParamsFiles $stage)
 
 $zip = Join-Path $dist "$name.zip"

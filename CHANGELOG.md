@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6 - 2026-12-18
+
+- **Generic patch folder:** patches in `Patches\Generic` go to every server, after the patches of its own OS. For example .NET, SQL Server or agent updates.
+- **OnlyIf** in a patch's .json: install it only on servers that have a certain program or file. Other servers skip it.
+- **Patch now...** in the right-click menu: starts one or more urgent servers at once, also when Max at once is reached.
+- **Reboot...** in the right-click menu: reboots one or more servers after you confirm, at most Max at once at the same time.
+- **Reboot and retry...** in the same menu: reboots, then installs the patches again. Everything that can be checked is checked before the reboot.
+- Both refuse the patching server, and servers that are being patched.
+- **Reboot needed** column: shows which servers still wait for a reboot. A patch run reboots such a server first and then patches it, without an extra question. Not with reboot option Never, and never on the patching server.
+- **Windows still busy with updates:** the tool shows when TiWorker or wusa is still working on a server, and the two reboot options wait for it.
+- **Never Done while wusa is running:** a patch only counts as finished when `wusa.exe` or `dism.exe` has really ended. The reboot at the end waits for that too, and a new run is refused while any `wusa.exe` is running.
+- **Several sets of credentials:** the new Account column shows which account each server uses, and you can enter accounts for several groups right after each other.
+- The server colours of 0.4 are back.
+- The worker, run by hand on a server that someone else is patching, no longer overwrites their status.
+
 ## 0.5 - 2026-12-18
 
 - **The patching server is never rebooted by the tool.** That covers the computer the tool runs on, the server with its shared folder, every computer the tool was started on, and names in `NeverReboot` in config.json. Patches without a "no restart" switch are refused there.

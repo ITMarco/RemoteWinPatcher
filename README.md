@@ -33,6 +33,7 @@ Get-ChildItem -Path <extracted folder> -Recurse | Unblock-File
   Patches\2019\            put the Server 2019 patches here (+ optional <patch>.json, exampleparams.json)
   Patches\2022\            put the Server 2022 patches here
   Patches\2025\            put the Server 2025 patches here
+  Patches\Generic\         put patches for every server here, whatever its OS
   Status\                  one status file per server (+ a .lock file while it is being patched)
   Logs\                    one log file per run, plus a history log per server
 ```
@@ -40,6 +41,10 @@ Get-ChildItem -Path <extracted folder> -Recurse | Unblock-File
 3. Put the patches in the folder for their OS. If one OS needs more than one file, they are installed **in name order**.
    For example, Server 2025 needs its checkpoint update before the monthly update, so name them `01-checkpoint ....msu` and `02-december ....msu`. Use leading zeros: name order is text order, so `10-...` would come before `2-...`.
    Supported file types: `.msu`, `.cab`, `.msi`, `.exe`.
+4. Put patches that are not tied to one OS, such as .NET, SQL Server or agent updates, in `Patches\Generic`. Every server gets them, after the patches of its own OS.
+   - Use `OnlyIf` in the patch's `.json` when only some servers need it (see below). For example, a SQL Server update fails on a server without SQL Server.
+   - Don't use the same file name in `Generic` and in an OS folder: the tool refuses that.
+   - Microsoft's .NET Framework updates (`.msu`) often differ per Windows version. Put those in the OS folder.
 
 ## Silent switches and parameter files
 
@@ -78,6 +83,7 @@ The **Create example params** button puts an `exampleparams.json` in every patch
 | RebootExitCodes | optional | Exit codes that mean "installed, reboot needed". Default: 3010, 1641. |
 | TimeoutMinutes | optional | Longest install time for this patch, 1 to 1440. Default: `InstallTimeoutMinutes` from config.json. |
 | Verify | optional | What must be on the server afterwards: a `Program` (name in the list of installed programs, `*` allowed) or a `File`, with an optional `MinVersion`. |
+| OnlyIf | optional | Install the patch only on servers that already have this `Program` or `File` (same form as `Verify`). Other servers skip it and go on with the next patch. |
 
 Some installers report success without installing anything. Without `Verify`, a successful .exe or .msi is therefore shown as **not verified**. Examples:
 
@@ -89,6 +95,17 @@ Some installers report success without installing anything. Without `Verify`, a 
 { "Arguments": "/S /norestart", "Verify": { "File": "C:\\Program Files\\Agent\\agent.exe" } }
 ```
 
+A SQL Server 2019 update in `Patches\Generic`, skipped by servers that don't have SQL Server 2019:
+
+```json
+{
+    "Arguments": "/quiet /IAcceptSQLServerLicenseTerms /Action=Patch /AllInstances",
+    "OnlyIf": { "Program": "Microsoft SQL Server 2019 (64-bit)" }
+}
+```
+
+Check the exact program name on one of your servers, in the list of installed programs. Try the update on one server first.
+
 Unknown or misspelled settings are refused before anything is installed. Names that start with `_` are comments.
 
 If an installer restarts the server by itself (exit code 1641), the tool waits for the server to come back, then continues with the remaining patches.
@@ -96,16 +113,30 @@ If an installer restarts the server by itself (exit code 1641), the tool waits f
 ## Using it
 
 - **Add servers:** type one or more names (separated by commas or spaces) and press Enter, or import a text file with **Import list...**. In the background, each new server gets a quick check right away:
-  - **Unreachable** (red): the name isn't in DNS, or the server doesn't answer on ports 5985, 445 or 135. It is switched off or firewalled.
-  - **NoAccess** (light yellow): the server answers, but refuses your account. Right-click it and choose **Use other credentials...**.
-  - **NoWinRM** (light yellow): the server answers, but WinRM (port 5985) is closed or doesn't work.
+  - **Unreachable** (purple): the name isn't in DNS, or the server doesn't answer on ports 5985, 445 or 135. It is switched off or firewalled.
+  - **NoAccess** (pink): the server answers, but refuses your account. Right-click it and choose **Use other credentials...**.
+  - **NoWinRM** (orange): the server answers, but WinRM (port 5985) is closed or doesn't work.
   - **Ready**: WinRM works and the OS has been detected.
 - **Enable WinRM:** for servers marked NoWinRM, on any OS. The tool runs `Enable-PSRemoting` on the server, first through WMI (DCOM) and, if that is blocked, through a temporary service over SMB (the way PsExec works, with nothing extra to install). It then waits until WinRM answers and detects the OS.
 - **Use other credentials...** (right-click on one or more servers): enter another account for those servers.
   - They are checked with that account. **Patch selected** and **Enable WinRM** use it too, until you close the window.
   - The password is not saved or logged.
   - With several servers it is tried on one first. If it is refused, the tool asks before trying the next one, so a typo can't lock the account.
+  - Different servers can use different accounts: select the first group and enter its account, then the next group. For example SRV01 and SRV02 with your own login, SRV03 and SRV04 with one account, SRV05 and SRV06 with another. You can then patch them all in one go.
+  - The **Account** column shows which account each server uses in **your** window. Other admins don't see it, and have their own.
   - **Use my own account again** goes back to your own login.
+- **Reboot needed** column: *Yes* when Windows, or a patch from an earlier run, still waits for a reboot. The bottom line counts these servers.
+  - Use **Reboot...** for them, or just patch them: the tool then **reboots them first and patches them after that**, without an extra question. The confirmation before patching lists them.
+  - With reboot option *Never*, and for servers that are never rebooted, they are patched without that first reboot.
+  - If you rebooted a server yourself, use **Detect OS** to refresh the column.
+- **Reboot...** (right-click on one or more servers): reboots them after you confirm, for example servers that show NeedsReboot.
+- **Reboot and retry...** (same menu): reboots them, waits until they are back, and then installs the patches again. Handy after a failed patch. Windows updates that are already there are skipped; .exe and .msi patches run again. The reboot option of the window applies to the reboot afterwards.
+- For both:
+  - Anyone logged on is logged off after 10 seconds, and unsaved work is lost.
+  - At most **Max at once** servers reboot at the same time. The tool waits until each one is back.
+  - Servers that are being patched, that still have an installer running, or that can't be reached are skipped.
+  - If Windows itself is still busy with updates, the tool waits for that first, up to `WindowsBusyMinutes`. If it takes longer, the server is not rebooted.
+  - The patching server is never rebooted this way either (see *Servers that are never rebooted*).
 - **Access problems...:** a list of all servers that were unreachable or refused the account, to copy and try again with another account:
   1. Tick which kinds you want (NoAccess, Unreachable, NoWinRM) and click **Copy names**. **Copy with reasons** adds the state and the error, separated by tabs, for example for Excel.
   2. Start the tool with the other account. In a command prompt: `runas /user:DOMAIN\account "cmd /c \"\\fs01\patching\Start-PatchTool.cmd\""` (the window shows this command with your own path).
@@ -113,6 +144,11 @@ If an installer restarts the server by itself (exit code 1641), the tool waits f
 
   The other account needs read/write access to the share. Start from a `\\server\share` path: a mapped drive letter usually doesn't exist for the other account.
 - **Patch selected:** select servers and pick a reboot option (IfRequired / Always / Never). The tool shows which patches each server will get, and asks you to confirm.
+- **Patch now (don't wait for a free slot)...** (right-click on one or more servers): for urgent servers.
+  - They start at once, all at the same time, also when **Max at once** is reached.
+  - Servers that were already waiting in your queue don't wait any longer. They use the reboot option that is chosen now.
+  - Nothing that is running is stopped. Your other waiting servers wait until there is room again.
+  - A server that another admin has queued or is patching stays theirs.
 - **Max at once:** sets how many servers *your* tool patches at the same time.
 - **Log panel:** select one server to see its newest log. Older runs are in the list above the log.
 - **Help:** a short guide with examples, inside the window.
@@ -131,10 +167,15 @@ For each server, the tool:
 
 Results after a patch run:
 - **Done**: installed and verified. A Windows update counts as verified when its KB shows in `Get-HotFix` **or** the Windows version went up. `Get-HotFix` doesn't list every update.
-- **NotVisible** (light yellow): installed without errors, but the KB isn't listed and the version didn't change. Check the server, for example with `DISM /Online /Get-Packages`.
-- **NeedsReboot** (light yellow): installed, but the server still needs a reboot because of the reboot option you chose.
+- **NotVisible** (yellow): installed without errors, but the KB isn't listed and the version didn't change. Check the server, for example with `DISM /Online /Get-Packages`.
+- **NeedsReboot** (light blue): installed, but the server still needs a reboot because of the reboot option you chose.
 - **NotVisible** is also used when the `Verify` check of a patch fails. The result then says **CHECK FAILED** and why.
 - **Failed**: see the log. The status lists which patches were done before the failure, and says **REBOOT STILL NEEDED** when one of those needs a reboot.
+
+**"Windows still busy with updates"** in the *Current step* column means that an update program is still working on the server. Better not reboot it yet.
+- `TiWorker`: Windows' own update worker. After a patch or a reboot it often cleans up for a while; it can also be Windows Update installing something else.
+- `wusa`: an `.msu` patch is being installed, by this tool or by someone else.
+- The time in the text is the last check. The window of the admin who patched the server looks again every 3 minutes.
 
 ## Logs
 
@@ -181,6 +222,7 @@ The technical details are under [Locks and working together](#locks-and-working-
 | DefaultReboot | IfRequired | Default reboot option. |
 | InstallTimeoutMinutes | 90 | Longest time one patch install may take. |
 | RebootTimeoutMinutes | 30 | Longest time a server may take to come back after a reboot. |
+| WindowsBusyMinutes | 30 | How long **Reboot...** and **Reboot and retry...** wait when Windows itself is still busy with updates. 0 = don't wait, and don't reboot either. |
 | StaleMinutes | 20 | How long without a sign of life before a run shows as Stale. |
 | RemovePatchAfterInstall | true | Delete the copied patch from the server after installing it. |
 | MinFreeSpaceGB | 5 | Free space to keep on the server on top of what the patch needs. |
@@ -211,9 +253,10 @@ The technical details are under [Locks and working together](#locks-and-working-
  │ (window, every 3 s)  │◄─────────►│ Status\<SERVER>.json     │            │   patch files (copied)  │
  │   │ starts           │           │ Status\<SERVER>.lock     │            │   RemotePatchInstall.*  │
  │   ▼                  │           │ Logs\<SERVER>_*.log      │            │                         │
- │ PatchWorker.ps1      │──────────►│ Patches\2019|2022|2025\  │            │ Scheduled task as SYSTEM│
- │ (1 process / server) │  WinRM    └──────────────────────────┘            │ runs wusa/dism/msiexec/ │
- │                      │─────────────────────────────────────────────────►│ the .exe                │
+ │ PatchWorker.ps1      │──────────►│ Patches\2019|2022|2025| │            │ Scheduled task as SYSTEM│
+ │ (1 process / server) │           │         Generic\         │            │ runs wusa/dism/msiexec/ │
+ │                      │  WinRM    └──────────────────────────┘            │ the .exe                │
+ │                      │─────────────────────────────────────────────────►│                         │
  └──────────────────────┘                                                   └─────────────────────────┘
  Admin PC 2 … same tool, same share: sees the same status, respects the same locks
 ```
@@ -246,17 +289,19 @@ The worker reads `Win32_OperatingSystem.BuildNumber` and `HKLM:\SOFTWARE\Microso
 | 26100 | Windows Server 2025 | `Patches\2025` |
 | other | shown with its own name | none: state **NotSupported** |
 
-The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulative update raises the UBR. To add an OS, add a line to `$OsMap` in `PatchCommon.ps1`.
+The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulative update raises the UBR. To add an OS, add a line to `$OsMap` in `PatchCommon.ps1`. Every OS in this table also gets the patches in `Patches\Generic`.
 
 ### What a patch run does, step by step
 
 1. **Lock.** The window creates `Status\<SERVER>.lock`. That is an atomic "create new file", so only one admin can get it. It then creates the run's log file and queues the server.
-2. **Start.** When a slot is free (**Max at once**), the window starts `PatchWorker.ps1 -Mode Patch -LockTaken -LogFile <file>`.
+2. **Start.** When a slot is free (**Max at once**), or at once with **Patch now**, the window starts `PatchWorker.ps1 -Mode Patch -LockTaken -LogFile <file>`.
 3. **WinRM check.** DNS lookup, TCP 5985 (2.5 s timeout), then `Test-WSMan -Authentication Default`. If the check fails, the run stops.
-4. **Connect and detect.** `New-PSSession`, then the OS, build/UBR, free space on the drive of `RemoteFolder`, and whether a reboot is pending (the CBS `RebootPending` and WU `RebootRequired` registry keys).
-5. **Pre-flight.** Every patch in the OS folder is checked: its `.json` must be valid, have `Arguments`, and have no unknown settings or invalid values. The switches are worked out and logged. If any patch has a problem, **nothing** is installed.
+4. **Connect and detect.** `New-PSSession`, then the OS, build/UBR, free space on the drive of `RemoteFolder`, and whether a reboot is still needed (see *Does the server still need a reboot?*).
+5. **Pre-flight.** Every patch in the OS folder and in `Generic` is checked: no name may be in both folders, its `.json` must be valid, have `Arguments`, and have no unknown settings or invalid values. The switches are worked out and logged. If any patch has a problem, **nothing** is installed.
 6. **Disk check.** About 2 × (the largest patch, or all patches when `RemovePatchAfterInstall` is false) + `MinFreeSpaceGB` must be free.
-7. **For each patch, in name order:**
+   - **Reboot first**, if the server still needs a reboot and the reboot option is not *Never*. This happens only after all the checks above. If it can't be done, nothing is installed.
+7. **For each patch, in name order, first the OS folder and then `Generic`:**
+   - With `OnlyIf`: if the program or file is not on the server, the patch is skipped (**Skipped**).
    - If the file name contains `KBnnnnnnn` and `Get-HotFix` already lists it, the patch is skipped (**AlreadyInstalled**).
    - **Copy** with `Copy-Item -ToSession`, in a background job. Progress (MB copied) is reported every 10 s, and the size is checked afterwards.
    - **Install** through a scheduled task running as SYSTEM (see *Remote execution*). The result is polled every 15 s, up to the timeout (see *When something goes wrong during an install*).
@@ -288,7 +333,7 @@ The patch itself runs **as SYSTEM**, with no desktop. An installer that waits fo
 
 ### Servers that are never rebooted
 
-A reboot of the computer the tool runs on would end every patch run started there. The tool therefore never reboots these servers, whatever reboot option you choose:
+A reboot of the computer the tool runs on would end every patch run started there. The tool therefore never reboots these servers, whatever reboot option you choose, and also not with **Reboot...** or **Reboot and retry...**:
 
 - the computer the tool is running on,
 - the server that holds the tool's shared folder,
@@ -299,7 +344,7 @@ How it works:
 - After connecting, the server is asked for its real name, so an alias or IP address makes no difference.
 - The check runs at the start and again right before the reboot command, the only one in the tool. If it can't be checked, the server is not rebooted.
 - Patches without a "no restart" switch (such as `/norestart` or `REBOOT=ReallySuppress`) are refused on these servers before anything is installed, because their installer could restart the server itself. This includes NSIS installers with the default `/S`.
-- The server ends as **NeedsReboot** when a reboot is needed. Reboot it yourself when it suits.
+- After a patch run, the server ends as **NeedsReboot** when a reboot is needed. Reboot it yourself when it suits.
 
 What the tool can't prevent: an installer that ignores its own "no restart" switch, and reboots by Windows Update, a GPO or another tool. If the shared folder is on a DFS path, add the real file servers to `NeverReboot`: the tool can't see them behind the DFS name. `legacy\Invoke-RemotePatch.ps1` does **not** have this protection.
 
@@ -310,11 +355,42 @@ What the tool can't prevent: an installer that ignores its own "no restart" swit
 | Unknown exit code | **Failed**, remaining patches skipped, no reboot. |
 | .exe or .msi doesn't finish in time | The installer and everything it started are stopped, and the result names them. An .msi may still be rolling back. |
 | .msu or .cab doesn't finish in time | **Failed**, but it is left running: stopping a Windows update halfway can damage Windows. |
-| An earlier install is still running | A new run is refused before anything is installed. It names the processes. |
+| An earlier install is still running, or any `wusa.exe` | A new run is refused before anything is installed. It names the processes. |
+| An .msu or .cab returns an exit code, but `wusa.exe` or `dism.exe` is still running | The run waits for it, up to the timeout. After that: **Failed**, never Done, and it is left running. |
+| A `wusa.exe` is running when the server should be rebooted at the end | The reboot waits for it, up to `WindowsBusyMinutes`. After that: **Failed**, with **REBOOT STILL NEEDED**. |
 | Connection lost | The worker reconnects, for up to `RebootTimeoutMinutes`, and picks up the result. If that fails: **Failed**, with the warning that the install may still finish. |
 | Server restarts during the install, exit code known | Counts as the reboot. The remaining patches continue. |
 | Server restarts during the install, exit code lost | Continues only if `Get-HotFix` lists the KB. Otherwise **Failed**: result unknown. |
 | The installer disappears without an exit code | **Failed** after about a minute. |
+
+### Reboot, and Reboot and retry
+
+**Reboot...** runs the worker in mode `Reboot`. It takes the server's lock, like a patch run, so a server can't be patched and rebooted at the same time.
+- It checks the protection and looks for an installer that is still running, sends the reboot command, and waits for the server as after a patch run (`RebootTimeoutMinutes`).
+- Afterwards the state is **Ready**, or **Done** when the server was **NeedsReboot** and its Windows version went up. `Verify` checks of an earlier patch run are not run again. The earlier result stays visible behind the reboot in `LastResult`.
+- A refused or cancelled reboot leaves the state as it was, with the reason in the step.
+
+**Reboot and retry...** is a normal patch run with `-RebootFirst`.
+- Everything that can be checked beforehand is checked **before** the reboot: the patches and their .json files, free space, the protection, and whether an installer is still running. If something is wrong, the server is not rebooted and keeps its state and earlier result.
+- All patches for that server (OS folder and `Generic`) are then installed again, not only the one that failed.
+- The reboot counts in the result. "rebooted 2 x" means once before the patches and once after them.
+- If the server doesn't come back, nothing is installed and it ends as **Failed**.
+
+### Does the server still need a reboot?
+
+The answer is yes when one of these is true:
+- the registry key `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending` exists,
+- the registry key `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired` exists,
+- an earlier run with this tool still needed a reboot (an .exe or .msi doesn't always leave a registry key), and the server has not been rebooted since.
+
+It is read at every detection and at the start and end of every patch run. If Windows still asks for a reboot right after one, the run goes on with a warning in the log; it never reboots twice in a row for this.
+
+### Is Windows itself still busy?
+
+- The server is asked for `wusa.exe` (always counts as busy) and `TiWorker.exe`. TiWorker can stay open for minutes without doing anything, so it only counts when it uses processor time or the disk during 5 seconds.
+- This is checked at every detection, after every patch run and every requested reboot. The result is in `Status\<SERVER>.busy`, apart from the status file, so a background check can never overwrite the status of a patch run.
+- After a patch run or reboot, the window that started it checks again every 3 minutes, until it has been quiet for 15 minutes (`WatchUntil`). That needs an open window. These checks (worker mode `BusyCheck`) use the `DetectParallel` limit, take no lock and don't keep a server from being patched.
+- The reboot at the end of a patch run only waits for `wusa.exe`, not for TiWorker: Windows finishes that work during the restart.
 
 ### Silent switches: how they are chosen
 
@@ -366,23 +442,23 @@ The result is cached per file (path + size + date). The library panel and the pa
 | State | Colour | Meaning | Active* |
 |---|---|---|---|
 | New | white | just added | |
-| Detecting | white | WinRM check / OS detection queued or running | yes |
-| Enabling | white | Enable WinRM queued or running | yes |
+| Detecting | light yellow | WinRM check / OS detection queued or running | yes |
+| Enabling | light yellow | Enable WinRM queued or running | yes |
 | Ready | white | WinRM works, OS known | |
-| NoAccess | light yellow | the server answers, but refuses the account (wrong rights or login) | |
-| NoWinRM | light yellow | the server answers, but WinRM is closed or doesn't work | |
-| Unreachable | red, white letters | not in DNS, or no answer on 5985/445/135 | |
-| NotSupported | white | OS is not 2019/2022/2025 | |
-| Queued | light blue | waiting for a free slot in someone's window | yes |
-| Running | light orange | copying / installing / verifying | yes |
-| Rebooting | light orange | waiting for the server to come back | yes |
-| Done | light green | finished and verified | |
-| NotVisible | light yellow | installed, but not visible on the server | |
-| NeedsReboot | light yellow | installed, reboot still needed | |
-| Failed | light pink | see `LastResult` and the log | |
-| Cancelled | white | removed from the queue before it started | |
-| Released | white | an admin released a stuck server | |
-| Stale | light pink | *shown only*: an active state with no sign of life for `StaleMinutes` | |
+| NoAccess | pink | the server answers, but refuses the account (wrong rights or login) | |
+| NoWinRM | orange | the server answers, but WinRM is closed or doesn't work | |
+| Unreachable | purple | not in DNS, or no answer on 5985/445/135 | |
+| NotSupported | grey | OS is not 2019/2022/2025 | |
+| Queued | blue | waiting for a free slot in someone's window | yes |
+| Running | yellow | copying / installing / verifying | yes |
+| Rebooting | orange-yellow | waiting for the server to come back | yes |
+| Done | green | finished and verified | |
+| NotVisible | yellow | installed, but not visible on the server | |
+| NeedsReboot | light blue | installed, reboot still needed | |
+| Failed | red | see `LastResult` and the log | |
+| Cancelled | grey | removed from the queue before it started | |
+| Released | grey | an admin released a stuck server | |
+| Stale | darker red | *shown only*: an active state with no sign of life for `StaleMinutes` | |
 
 \* Active states have a heartbeat. Workers update it every 10–15 s while they wait; the window updates it every 60 s for its queued servers.
 
@@ -398,7 +474,9 @@ The result is cached per file (path + size + date). The library panel and the pa
 | LastUpdate | last time the file was written |
 | LastResult, LastRun | summary and time of the last patch run |
 | PatchResults | per patch: `<file>: <result>` from the last run |
-| PendingReboot, FreeGB | from the last detection |
+| PendingReboot | `True` when the server still needs a reboot |
+| StateBefore | state before the current run, to go back to when a reboot is refused or cancelled |
+| FreeGB | from the last detection |
 | AddedBy, AddedAt | who added the server, and when |
 
 Writes go to a temporary file first, which is then swapped in with `File.Replace`, so readers never see a half-written file. Reads retry briefly while a swap happens.
@@ -410,7 +488,7 @@ Writes go to a temporary file first, which is then swapped in with `File.Replace
 - A detection or Enable WinRM never takes the lock. While a server is locked, it won't change that server's State, Step or Owner.
 - If a worker process ends without writing a final state (for example it was killed), the window that started it marks the server **Failed** and removes the lock.
 - **Release stuck server** only works on a server that is **Stale** (an active state with a heartbeat older than `StaleMinutes`), or that still has a lock file while nothing is active. A server that is active with a fresh heartbeat, or that runs in your own window, can't be released.
-- **Throttling:** *Max at once* limits the patch runs of **your** window. Detections and Enable WinRM share a separate limit, `DetectParallel`. Every admin's window has its own limits.
+- **Throttling:** *Max at once* limits the patch runs of **your** window. Detections and Enable WinRM share a separate limit, `DetectParallel`. Every admin's window has its own limits. **Patch now** ignores *Max at once*, but its runs count: ordinary servers start again when fewer than *Max at once* are running.
 - Closing the window cancels **your** queued servers (and releases their locks). Runs that have already started keep going.
 
 ### WinRM check and Enable WinRM
@@ -464,14 +542,17 @@ The command is sent Base64-encoded, so no quoting problems.
 .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Detect
 .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode EnableWinRM
 .\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Patch -Reboot IfRequired
+.\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Reboot                 # reboots without asking
+.\PatchWorker.ps1 -Root \\fs01\patching -Server SRV01 -Mode Patch -RebootFirst     # reboots without asking, then patches
 ```
 
 | Parameter | Values | Meaning |
 |---|---|---|
 | -Root | path | data folder (share) |
 | -Server | name | the server |
-| -Mode | Detect (default), EnableWinRM, Patch | what to do |
+| -Mode | Detect (default), EnableWinRM, Patch, Reboot, BusyCheck | what to do |
 | -Reboot | IfRequired (default), Always, Never | Patch mode only |
+| -RebootFirst | switch | Patch mode only: reboot the server first, then patch |
 | -LockTaken | switch | the window already holds the lock. Without it, the worker takes the lock itself. |
 | -LogFile | path | log file to continue in; without it, a new one is created |
 | -Credential | credential | other account for the server: `-Credential (Get-Credential)` |
@@ -483,7 +564,7 @@ Exit code: 0 = finished (also for NotSupported/Unreachable during detection), 1 
 1. Set `$ToolVersion` in `PatchCommon.ps1`, and add the changes to `CHANGELOG.md`.
 2. Run `.\build-release.ps1`. It creates `dist\RemoteWinPatcher-<version>.zip` with:
    - the tool files, README, CHANGELOG and `legacy\`,
-   - `Patches\2019|2022|2025\` with an `exampleparams.json` and a placeholder text.
+   - `Patches\2019|2022|2025|Generic\` with an `exampleparams.json` and a placeholder text.
    - The paths inside the zip use `/`, so any unzip tool works.
 3. Commit, tag and publish:
 
@@ -503,7 +584,7 @@ gh release create v<version> .\dist\RemoteWinPatcher-<version>.zip --title "Remo
 ### Limits
 
 - Patch runs depend on the PC of the admin who started them. If that PC shuts down, the run stops and shows as **Stale**.
-- Only Windows Server 2019, 2022 and 2025 are patched. Other OS versions are detected and shown, but not patched.
+- Only Windows Server 2019, 2022 and 2025 are patched. Other OS versions are detected and shown, but not patched, also not from `Patches\Generic`.
 - Installer detection for `.exe` is a best guess. For anything unusual, add a `.json`.
 - `Get-HotFix` doesn't list every update, so verification also uses the Windows version (UBR).
 - No scheduling: a run starts when you click **Patch selected**.
@@ -525,6 +606,9 @@ gh release create v<version> .\dist\RemoteWinPatcher-<version>.zip --title "Remo
 | Install hangs until the timeout | The installer waits for input: wrong silent switches. Add or fix the `.json`, and test the switches by hand on one server. |
 | "unknown setting ..." in a `.json` | A typo, or a setting that doesn't exist. The message lists the valid ones. |
 | "An earlier install is still running" | Wait until it is finished. If it hangs, look at the named processes on the server. |
+| "... is in both Patches\2022 and Patches\Generic" | Remove one of the two, or rename it. |
+| A patch shows **Skipped** but should be installed | Its `OnlyIf` program or file was not found. The result says what was looked for. Compare it with the list of installed programs on the server. |
+| "Windows still busy with updates" doesn't go away | Look at the server: `C:\Windows\Logs\CBS\CBS.log` shows what TiWorker is doing. Don't stop `TiWorker.exe` or `wusa.exe`: that can damage Windows. |
 | CHECK FAILED | The installer reported success, but the program or file isn't there or is too old. Check the switches and the `Verify` setting. |
 | Failed with exit code 0x80240017 | NotApplicable: wrong patch for this OS, or it's superseded. For Server 2025, check that the checkpoint update comes first (name order). |
 | **NotVisible** | Run `DISM /Online /Get-Packages` or check *Installed updates* on the server. Check that the right patch is in the right folder. |

@@ -16,8 +16,9 @@
 param(
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Server,
-    [ValidateSet('Detect', 'Patch', 'EnableWinRM')][string]$Mode = 'Detect',
+    [ValidateSet('Detect', 'Patch', 'EnableWinRM', 'Reboot', 'BusyCheck')][string]$Mode = 'Detect',
     [ValidateSet('Always', 'IfRequired', 'Never')][string]$Reboot = 'IfRequired',
+    [switch]$RebootFirst,   # Patch mode: reboot the server first, then patch ("Reboot and retry")
     [switch]$LockTaken,     # the window already took the server's lock
     [string]$LogFile,       # log file of this run (the window creates it when queueing); new one if empty
     [pscredential]$Credential   # other account for the server; by hand: -Credential (Get-Credential)
@@ -47,6 +48,7 @@ if ($Credential) { $auth.Credential = $Credential; $account = $Credential.UserNa
 $failState = 'Failed'        # state to end in when the run fails; set to NoAccess / NoWinRM / Unreachable when we can't get in
 $taskName = 'RemotePatchInstall'
 $remoteFolder = $cfg.RemoteFolder
+if ($Mode -eq 'BusyCheck') { $LogFile = Get-HistoryLogFile $Root $Server }      # runs often: no log file of its own
 if (-not $LogFile) { $LogFile = New-RunLogFile $Root $Server }
 
 function Write-Log([string]$Message, [string]$Level = 'INFO') {
@@ -57,7 +59,8 @@ function Write-Log([string]$Message, [string]$Level = 'INFO') {
 function Set-Status([hashtable]$Set) {
     $Set['Heartbeat'] = (Get-Date).ToString('s')
     # A detection / WinRM fix must never overwrite the state of a patch run someone else just started
-    if ($Mode -ne 'Patch' -and (Test-ServerLock $Root $Server)) {
+    if ($Mode -in $LockModes -and -not $ownLock) { return }       # someone else has the lock: leave their status alone
+    if ($Mode -notin $LockModes -and (Test-ServerLock $Root $Server)) {
         foreach ($k in 'State', 'Step', 'Owner', 'Heartbeat') { $Set.Remove($k) }
         if (-not $Set.Count) { return }
     }
@@ -206,6 +209,77 @@ function Get-NeverRebootReason {
     } catch { "could not check if this is a patching server: $(Get-ShortError $_)" }
 }
 
+function Assert-RebootAllowed {
+    $why = Get-NeverRebootReason
+    if ($why) { throw "this server is never rebooted by the tool ($why). Reboot it yourself when it suits." }
+}
+
+function Get-WindowsBusy { [string](Invoke-Command -Session $script:session -ScriptBlock $WindowsBusyScript -ArgumentList 5 -ErrorAction Stop) }
+
+# Records whether Windows is still working on updates. -Watch: keep checking for a while, also when it is quiet
+# now, because that work often starts a few minutes after a patch or a reboot. The check itself is done by the window.
+function Update-WindowsBusy([switch]$Watch) {
+    try {
+        $before = Read-BusyInfo $Root $Server
+        $busy = if ($script:session) { Get-WindowsBusy } else { '' }
+        $now = Get-Date
+        if ([bool]$busy -ne [bool]$before.Busy) {
+            Write-Log $(if ($busy) { "Windows is still working on updates ($busy.exe). Better not reboot the server now." } else { 'Windows is no longer working on updates.' })
+        }
+        $until = if ($busy -or $Watch) { $now.AddMinutes(15) } elseif ($before.WatchUntil) { [datetime]$before.WatchUntil } else { $now }
+        if (-not $busy -and $until -le $now) { Remove-BusyInfo $Root $Server; return }
+        Write-SharedJson (Get-BusyFile $Root $Server) ([ordered]@{ Server = $Server; Busy = [bool]$busy; Program = $busy; Checked = $now.ToString('s'); WatchUntil = $until.ToString('s'); Owner = $me })
+    } catch { Write-Log "Could not check if Windows is still working on updates: $(Get-ShortError $_)" 'WARN' }
+}
+
+# Before a reboot: give Windows time to finish its own update work. -OnlyWusa: for the reboot at the end of a patch
+# run, where TiWorker may be busy (it finishes during the restart) but a wusa.exe means a patch is still being installed.
+function Wait-ForWindowsIdle([switch]$OnlyWusa) {
+    $start = Get-Date
+    while ($busy = Get-WindowsBusy) {
+        if ($OnlyWusa -and $busy -ne 'wusa') { return }
+        $minutes = [int][math]::Floor(((Get-Date) - $start).TotalMinutes)
+        if ($minutes -ge [int]$cfg.WindowsBusyMinutes) {
+            throw "Windows is still working on updates ($busy); waited $minutes minutes. Check the server, and try again later or reboot it yourself."
+        }
+        if (-not $logged) { $logged = $true; Write-Log "Windows is still working on updates ($busy). Waiting up to $($cfg.WindowsBusyMinutes) minutes before the reboot." 'WARN' }
+        Set-Status @{ Step = "Waiting to reboot: Windows is still working on updates ($busy, $minutes min)" }
+        Start-Sleep -Seconds 30
+    }
+}
+
+# The only place in this tool that reboots a server. Refuses servers that must never be rebooted.
+function Send-RebootCommand {
+    Assert-RebootAllowed
+    $code = Invoke-Command -Session $script:session {
+        $global:LASTEXITCODE = 0
+        shutdown.exe /r /t 10 /d p:2:17 /c 'Reboot by RemoteWinPatcher' 2>&1 | Out-Null
+        $LASTEXITCODE
+    }
+    if ($code -notin 0, 1115, 1190) { throw "the reboot command failed with exit code $code." }     # 1115 / 1190: a reboot was already under way
+}
+
+# Does this server still need a reboot? Windows says so in the registry. An .exe or .msi that asked for a reboot
+# doesn't always leave a trace there, so an earlier run that still needed one counts too, unless it was rebooted since.
+function Test-RebootNeeded($info, $old) {
+    if ($info.PendingReboot) { return $true }
+    if (-not $old -or -not $old.LastRun -or ($old.PendingReboot -ne 'True' -and $stateBefore -ne 'NeedsReboot')) { return $false }
+    $info.LastBoot -lt [datetime]$old.LastRun
+}
+
+# Reboots because someone asked for it or the server still needed it, and waits until the server is back
+function Restart-OnRequest([string]$why = "on request of $me") {
+    Assert-RebootAllowed
+    Wait-ForWindowsIdle
+    Set-Status @{ State = 'Rebooting'; Step = "Rebooting $why" }
+    Write-Log "Rebooting $why."
+    Send-RebootCommand
+    $script:rebootSent = $true
+    Remove-PSSession $script:session -ErrorAction SilentlyContinue; $script:session = $null
+    $script:session = Wait-ForReboot $script:info.LastBoot
+    Write-Log 'Server is back online.' 'OK'
+}
+
 # Connects again after the connection dropped during an install (network problem, or the server is restarting)
 function Connect-Again([string]$stepText) {
     if ($script:session) { try { Remove-PSSession $script:session -ErrorAction SilentlyContinue } catch { }; $script:session = $null }
@@ -247,7 +321,7 @@ function Install-PatchOnServer($patch, $params, [string]$stepText) {
 
     $start = Get-Date
     $deadline = $start.AddMinutes($timeoutMinutes)
-    $result = $null; $rebooted = $false; $lost = 0
+    $result = $null; $rebooted = $false; $lost = 0; $stillRunning = ''
     $cleanup = $true        # false when the installer may still be running: leave its files alone
     try {
         while (-not $result) {
@@ -268,7 +342,24 @@ function Install-PatchOnServer($patch, $params, [string]$stepText) {
                 continue
             }
             if ($poll.Boot -gt $script:bootTime.AddSeconds(30)) { $rebooted = $true; $script:bootTime = $poll.Boot }
-            if ($poll.Result) { $result = $poll.Result; break }
+            if ($poll.Result) {
+                # Never call a Windows update finished while wusa or dism is still at work, whatever exit code we got
+                if ($isWindowsUpdate -and -not $rebooted) {
+                    try { $left = @(Invoke-Command -Session $script:session -ScriptBlock $LeftoverScript -ArgumentList $remoteFolder -ErrorAction Stop | Where-Object { $_ -match '^(wusa|dism)\.exe' }) }
+                    catch { continue }      # connection lost: the next round connects again
+                    if ($left) {
+                        if (-not $stillRunning) { Write-Log "$stepText - the installer returned exit code $($poll.Result.ExitCode), but $($left -join ', ') is still running. Waiting for it." 'WARN' }
+                        $stillRunning = $left -join ', '
+                        if ((Get-Date) -gt $deadline) {
+                            $cleanup = $false
+                            throw "Install of ${fileName}: the installer returned exit code $($poll.Result.ExitCode), but $stillRunning was still running after $timeoutMinutes minutes. It was left running. Wait until it is finished and check the server before trying again."
+                        }
+                        Set-Status @{ Step = "$stepText - waiting for $stillRunning ($([int]((Get-Date) - $start).TotalMinutes) min)" }
+                        continue
+                    }
+                }
+                $result = $poll.Result; break
+            }
             if ($rebooted) { return [pscustomobject]@{ ExitCode = $null; Rebooted = $true } }
 
             $elapsed = (Get-Date) - $start
@@ -322,16 +413,34 @@ function Wait-ForReboot($bootBefore) {
 
 # ===================================================================================================
 $session = $null
+
+# ---- BusyCheck mode: only looks if Windows is still working on updates; never touches the server's status ----
+if ($Mode -eq 'BusyCheck') {
+    $exitCode = 0
+    try {
+        if ($credProblem) { throw $credProblem }
+        $session = New-PSSession -ComputerName $Server @auth
+        Update-WindowsBusy
+    } catch { $exitCode = 1 }      # no connection right now: the window tries again later
+    finally { if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue } }
+    exit $exitCode
+}
+
 $ownLock = $LockTaken.IsPresent
 $remoteName = ''
 try { Register-ToolHost $Root } catch { Write-Log "Could not register this computer as a patching server: $($_.Exception.Message)" 'WARN' }
 try {
-    if ($Mode -eq 'Patch' -and -not $ownLock) {
+    if ($Mode -in $LockModes -and -not $ownLock) {
         if (-not (New-ServerLock $Root $Server)) { throw "Server is locked by $(Get-LockOwner $Root $Server)" }
         $ownLock = $true
     }
 
-    $startState = switch ($Mode) { 'Patch' { 'Running' } 'EnableWinRM' { 'Enabling' } default { 'Detecting' } }
+    # State before this run, to go back to when a requested reboot is refused
+    $old = Read-ServerStatus $Root $Server
+    $stateBefore = if (-not $old) { 'New' } elseif ($old.State -in $ActiveStates) { [string]$old.StateBefore } else { [string]$old.State }
+    if (-not $stateBefore -or $stateBefore -in $ActiveStates) { $stateBefore = 'Ready' }
+
+    $startState = switch ($Mode) { 'Patch' { 'Running' } 'Reboot' { 'Running' } 'EnableWinRM' { 'Enabling' } default { 'Detecting' } }
     Set-Status @{ State = $startState; Step = 'Checking WinRM'; Owner = $me }
     if ($Mode -eq 'Patch') { Write-Log "=== Patch started (reboot: $Reboot) on $env:COMPUTERNAME as $account ===" }
     else { Write-Log "=== $Mode started on $env:COMPUTERNAME as $account ===" }
@@ -342,7 +451,7 @@ try {
     if (-not $reach.Ok) {
         Write-Log $reach.Reason 'WARN'
         $failState = $reach.State
-        if ($Mode -eq 'Patch') { throw $reach.Reason }
+        if ($Mode -in $LockModes) { throw $reach.Reason }
         if ($Mode -eq 'Detect') {
             Set-Status @{ State = $reach.State; Step = $reach.Reason }
             return
@@ -382,11 +491,32 @@ try {
     $neverReboot = Get-NeverRebootReason
     $os = $OsMap[$info.Build]
     $versionBefore = "$($info.Build).$($info.UBR)"
+    $rebootNeeded = Test-RebootNeeded $info $old
     $osName = if ($os) { $os.Name } else { $info.Caption }
     $folder = if ($os) { $os.Folder } else { '' }
     Set-Status @{ OS = $osName; Build = $info.Build; Version = $versionBefore; PatchFolder = $folder
-                  PendingReboot = [string]$info.PendingReboot; FreeGB = [string]$info.FreeGB; NeverReboot = $neverReboot }
-    Write-Log "Detected: $($info.Caption), version $versionBefore, $($info.FreeGB) GB free, reboot pending: $($info.PendingReboot)"
+                  PendingReboot = [string]$rebootNeeded; FreeGB = [string]$info.FreeGB; NeverReboot = $neverReboot }
+    Write-Log "Detected: $($info.Caption), version $versionBefore, $($info.FreeGB) GB free, reboot needed: $rebootNeeded"
+
+    # ---- Reboot mode: someone chose "Reboot..." -----------------------------------------------------
+    if ($Mode -eq 'Reboot') {
+        $leftovers = @(Invoke-Command -Session $session -ScriptBlock $LeftoverScript -ArgumentList $remoteFolder)
+        if ($leftovers) { throw "an install is still running on the server: $($leftovers -join ', ')." }
+        Restart-OnRequest
+        $after = Get-OsInfo $session
+        $versionAfter = "$($after.Build).$($after.UBR)"
+        $versionText = if ($versionAfter -ne $versionBefore) { "version $versionBefore -> $versionAfter" } else { "version $versionAfter" }
+        # A patch run that only waited for its reboot is done when the Windows version went up
+        $finalState = if (-not $os) { 'NotSupported' } elseif ($stateBefore -eq 'NeedsReboot' -and $versionAfter -ne $versionBefore) { 'Done' } else { 'Ready' }
+        $result = "Rebooted $(Get-Date -Format 'yyyy-MM-dd HH:mm') ($versionText)."
+        $earlier = "$($old.LastResult)" -replace '^Rebooted \d{4}-.*?\)\.( Before that: )?', ''
+        if ($earlier) { $result += " Before that: $earlier" }
+        Update-WindowsBusy -Watch
+        Set-Status @{ State = $finalState; Step = "Rebooted, the server is back ($versionText)"; Version = $versionAfter
+                      PendingReboot = [string]$after.PendingReboot; FreeGB = [string]$after.FreeGB; LastResult = $result }
+        Write-Log "Finished ($finalState): $versionText" 'OK'
+        return
+    }
 
     if (-not $os) {
         Set-Status @{ State = 'NotSupported'; Step = "No patch folder for build $($info.Build) ($($info.Caption))" }
@@ -394,17 +524,19 @@ try {
         return
     }
     if ($Mode -ne 'Patch') {
+        Update-WindowsBusy
         Set-Status @{ State = 'Ready'; Step = "Detected (patch folder Patches\$folder)$(if ($Credential) { " as $account" })$(if ($neverReboot) { " - never rebooted: $neverReboot" })" }
         return
     }
 
     # ---- Patch mode ------------------------------------------------------------------------------
     $patches = @(Get-PatchSet $Root $folder)
-    if (-not $patches.Count) { throw "No patches in Patches\$folder. Put the patch files for $osName there." }
-    Write-Log "Patches for ${osName}: $($patches.Name -join ', ')"
+    if (-not $patches.Count) { throw "No patches in Patches\$folder or Patches\$GenericFolder. Put the patch files for $osName there." }
+    Write-Log "Patches for ${osName}: $(($patches | ForEach-Object { Get-PatchLabel $_ }) -join ', ')"
 
     # Check every patch and its .json before anything is copied or installed
     $problems = @($patches | ForEach-Object { Test-PatchReady $_ } | Where-Object { $_ })
+    foreach ($n in @(Get-DuplicatePatches $patches)) { $problems += "$n is in both Patches\$folder and Patches\$GenericFolder; keep one of them" }
     if ($problems) { throw ('Patch folder not ready, nothing was installed: ' + ($problems -join ' | ')) }
     if ($neverReboot) {
         Write-Log "This server is never rebooted by the tool ($neverReboot). Reboot option $Reboot is ignored." 'WARN'
@@ -420,8 +552,9 @@ try {
     if ($neverReboot -and $mayRestart) {
         throw "Nothing was installed: this server must never be rebooted automatically ($neverReboot), and these patches have no 'no restart' switch, so they could restart it themselves: $($mayRestart -join ', '). Install them by hand, or add the switch in their .json."
     }
-    Set-Status @{ PatchResults = @() }
-    if ($info.PendingReboot) { Write-Log 'Server already had a reboot pending before patching.' 'WARN' }
+    # A server that still needs a reboot gets it first: many updates fail or wait until that is done
+    $rebootBefore = $rebootNeeded -and $Reboot -ne 'Never' -and -not $RebootFirst
+    if ($rebootNeeded -and -not $rebootBefore -and -not $RebootFirst) { Write-Log 'Server still needs a reboot from before, but it may not be rebooted now. Patching without it.' 'WARN' }
 
     $needBytes = if ($cfg.RemovePatchAfterInstall) { ($patches | Measure-Object Length -Maximum).Maximum } else { ($patches | Measure-Object Length -Sum).Sum }
     $needGB = [math]::Round($needBytes * 2 / 1GB + $cfg.MinFreeSpaceGB, 1)
@@ -432,16 +565,36 @@ try {
     $leftovers = @(Invoke-Command -Session $session -ScriptBlock $LeftoverScript -ArgumentList $remoteFolder)
     if ($leftovers) { throw "An earlier install is still running on the server: $($leftovers -join ', '). Nothing was installed; try again when it is finished." }
 
+    # "Reboot and retry", or a server that still needs a reboot: only now, when everything that can be checked beforehand is fine.
+    # $versionBefore stays the version from before this reboot, so an update that it completes counts too.
+    $bootTime = $info.LastBoot; $rebootCount = 0
+    if ($RebootFirst -or $rebootBefore) {
+        if ($RebootFirst) { Restart-OnRequest } else { Restart-OnRequest 'before patching, because the server still needed a reboot' }
+        $back = Get-OsInfo $session
+        if ($back.PendingReboot) { Write-Log 'Windows still says it needs a reboot, right after one. Going on with the patches.' 'WARN' }
+        $bootTime = $back.LastBoot; $rebootCount = 1
+        Set-Status @{ State = 'Running'; Step = 'Rebooted, installing the patches'; PendingReboot = [string]$back.PendingReboot }
+    }
+
     Invoke-Command -Session $session { param($f) New-Item -ItemType Directory -Path $f -Force | Out-Null } -ArgumentList $remoteFolder
 
+    Set-Status @{ PatchResults = @() }
     $results = New-Object System.Collections.Generic.List[string]   # remembered per patch, also in the status file
     $installed = 0; $osInstalled = 0; $installedSinceReboot = 0; $needReboot = $false
-    $kbs = @(); $checks = @(); $rebootCount = 0; $bootTime = $info.LastBoot; $i = 0
+    $kbs = @(); $checks = @(); $i = 0
     foreach ($p in $patches) {
         $i++
         $stepText = "Patch $i/$($patches.Count): $($p.Name)"
         $params = $paramsByName[$p.Name]
         $isOsPatch = $p.Extension.ToLower() -in '.msu', '.cab'
+        if ($params -and $params.PSObject.Properties['OnlyIf']) {
+            $v = Invoke-Command -Session $session -ScriptBlock $VerifyScript -ArgumentList $params.OnlyIf.File, $params.OnlyIf.Program, $params.OnlyIf.MinVersion
+            if (-not $v.Ok) {
+                Write-Log "$stepText - skipped, not meant for this server (OnlyIf): $($v.Text)."
+                $results.Add("$($p.Name): Skipped ($($v.Text))"); Set-Status @{ PatchResults = @($results) }
+                continue
+            }
+        }
         $kb = if ($p.Name -match '(KB\d{6,8})') { $Matches[1].ToUpper() } else { $null }
         if ($kb) {
             if ($isOsPatch) { $kbs += $kb }
@@ -517,8 +670,10 @@ try {
     }
     if ($doReboot) {
         Set-Status @{ State = 'Rebooting'; Step = 'Rebooting after all patches' }
+        Wait-ForWindowsIdle -OnlyWusa
+        Set-Status @{ Step = 'Rebooting after all patches' }
         Write-Log "All $($patches.Count) patch(es) done - rebooting server."
-        Invoke-Command -Session $session { shutdown.exe /r /t 10 /d p:2:17 /c 'Reboot after patch install (RemoteWinPatcher)' }
+        Send-RebootCommand
         $needReboot = $false
         Remove-PSSession $session -ErrorAction SilentlyContinue; $session = $null
         $session = Wait-ForReboot $bootTime
@@ -550,6 +705,7 @@ try {
 
     $details = "$versionBefore -> $versionAfter; " + (@($results) -join '; ')
     if ($rebootCount) { $details += "; rebooted $rebootCount x" }
+    if ($rebootBefore) { $details += ' (the first time before the patches, because it still needed a reboot)' }
 
     if ($needReboot) {
         $finalState = 'NeedsReboot'; $step = 'Installed - the server still needs a reboot'
@@ -573,7 +729,8 @@ try {
         if ($kbMissing.Count -and $versionUp) { $summary += " (version went up; $($kbMissing -join ',') not listed by Get-HotFix)" }
     }
 
-    Set-Status @{ State = $finalState; Step = $step; Version = $versionAfter; PendingReboot = [string]$after.PendingReboot
+    Update-WindowsBusy -Watch
+    Set-Status @{ State = $finalState; Step = $step; Version = $versionAfter; PendingReboot = [string]($after.PendingReboot -or $needReboot)
                   FreeGB = [string]$after.FreeGB; LastResult = $summary; LastRun = (Get-Date).ToString('s'); PatchResults = @($results) }
     Write-Log "Finished ($finalState): $summary" $(if ($finalState -eq 'Done') { 'OK' } else { 'WARN' })
 }
@@ -582,8 +739,18 @@ catch {
     Write-Log $msg 'ERROR'
     if ($Mode -eq 'Patch') {
         if ($needReboot) { $msg += ' REBOOT STILL NEEDED for the patches that were installed before this.'; Set-Status @{ PendingReboot = 'True' } }
+        if ($i -or $rebootSent) { Update-WindowsBusy -Watch }       # something was started on the server
         $done = if ($results -and $results.Count) { " Results so far: $(@($results) -join '; ')" } else { '' }
-        Set-Status @{ State = $failState; Step = $msg; LastResult = "FAILED: $msg$done"; LastRun = (Get-Date).ToString('s') }
+        if ($RebootFirst -and -not $rebootSent) {
+            # Nothing happened to the server: keep its state and earlier result
+            Set-Status @{ State = $(if ($failState -eq 'Failed') { $stateBefore } else { $failState }); Step = "Not rebooted, not retried: $msg" }
+        } else {
+            Set-Status @{ State = $failState; Step = $msg; LastResult = "FAILED: $msg$done"; LastRun = (Get-Date).ToString('s') }
+        }
+    } elseif ($Mode -eq 'Reboot') {
+        if ($rebootSent) { Set-Status @{ State = 'Failed'; Step = "Reboot was started, but: $msg" } }
+        elseif ($failState -ne 'Failed') { Set-Status @{ State = $failState; Step = "Not rebooted: $msg" } }
+        else { Set-Status @{ State = $stateBefore; Step = "Not rebooted: $msg" } }
     } elseif ($Mode -eq 'EnableWinRM') {
         if ($enableDenied -and $failState -eq 'NoWinRM') { $failState = 'NoAccess'; $msg = "Access denied for ${account}. $msg" }
         Set-Status @{ State = $failState; Step = "Enable WinRM failed: $msg" }

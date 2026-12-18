@@ -1,7 +1,7 @@
 # Shared helpers for PatchTool.ps1 (the window) and PatchWorker.ps1 (does the work for one server).
 # Dot-source this file:  . (Join-Path $PSScriptRoot 'PatchCommon.ps1')
 
-$ToolVersion = '0.5'
+$ToolVersion = '0.6'
 
 # Started from PowerShell 7, Windows PowerShell inherits its module folders and then fails to load some of
 # its own modules (such as the one that protects passwords). Put our own module folder first.
@@ -16,8 +16,15 @@ $OsMap = [ordered]@{
     '26100' = @{ Name = 'Windows Server 2025'; Folder = '2025' }
 }
 
+# Patches for every server, whatever its OS (such as .NET or SQL Server updates): installed after the OS patches
+$GenericFolder = 'Generic'
+$PatchFolders = @($OsMap.Values | ForEach-Object { $_.Folder }) + $GenericFolder
+
 # States in which someone is (or should be) busy with a server
 $ActiveStates = 'Queued', 'Running', 'Rebooting', 'Detecting', 'Enabling'
+
+# Work that changes the server: needs the server's lock, and shares the "Max at once" limit
+$LockModes = 'Patch', 'Reboot'
 
 # States in which the tool cannot reach the server over WinRM
 $NoRemotingStates = 'NoAccess', 'NoWinRM', 'Unreachable'
@@ -56,6 +63,7 @@ function Get-DefaultConfig {
         DefaultReboot           = 'IfRequired'        # Always | IfRequired | Never
         InstallTimeoutMinutes   = 90                  # per patch
         RebootTimeoutMinutes    = 30
+        WindowsBusyMinutes      = 30                  # "Reboot..." waits this long for Windows' own update work (TiWorker)
         StaleMinutes            = 20                  # no sign of life for this long = "Stale"
         RemovePatchAfterInstall = $true               # delete the copied patch from the server after installing
         MinFreeSpaceGB          = 5                   # free space to keep on the server's drive on top of the patch
@@ -67,7 +75,7 @@ function Get-DefaultConfig {
 function Initialize-ToolFolders {
     param([string]$Root)
     foreach ($d in 'Status', 'Logs', 'Patches') { New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null }
-    foreach ($os in $OsMap.Values) { New-Item -ItemType Directory -Force -Path (Join-Path $Root "Patches\$($os.Folder)") | Out-Null }
+    foreach ($f in $PatchFolders) { New-Item -ItemType Directory -Force -Path (Join-Path $Root "Patches\$f") | Out-Null }
     $cfgFile = Join-Path $Root 'config.json'
     if (-not (Test-Path -LiteralPath $cfgFile)) { Get-DefaultConfig | ConvertTo-Json | Set-Content -LiteralPath $cfgFile -Encoding UTF8 }
 }
@@ -182,11 +190,10 @@ function Read-ServerStatus {
 }
 
 # Writes to a temp file first and then swaps it in, so readers never see a half-written file.
-function Write-ServerStatus {
-    param([string]$Root, $Status)
-    $file = Get-StatusFile $Root $Status.Server
+function Write-ServerStatus { param([string]$Root, $Status) Write-SharedJson (Get-StatusFile $Root $Status.Server) $Status }
+function Write-SharedJson([string]$file, $Data) {
     $tmp = '{0}.{1}.{2}.tmp' -f $file, $PID, [guid]::NewGuid().ToString('N').Substring(0, 6)
-    [IO.File]::WriteAllText($tmp, ($Status | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($tmp, ($Data | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
     for ($i = 0; $i -lt 10; $i++) {
         try {
             if (Test-Path -LiteralPath $file) { [IO.File]::Replace($tmp, $file, $null) } else { [IO.File]::Move($tmp, $file) }
@@ -213,6 +220,16 @@ function Get-AllServerStatus {
         ForEach-Object { Read-ServerStatus $Root $_.BaseName } | Where-Object { $_ -and $_.Server }
 }
 
+# ---- Is Windows itself still working on updates (wusa.exe, TiWorker.exe)? -------------------------------------
+# Kept in its own file (Status\<SERVER>.busy), so a background check can never overwrite the status of a patch run.
+# WatchUntil: the window of Owner checks again until then.
+function Get-BusyFile { param([string]$Root, [string]$Server) Join-Path $Root ("Status\{0}.busy" -f $Server.ToUpper()) }
+function Read-BusyInfo([string]$Root, [string]$Server) {
+    $file = Get-BusyFile $Root $Server
+    try { if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) | ConvertFrom-Json } } catch { }
+}
+function Remove-BusyInfo([string]$Root, [string]$Server) { Remove-Item -LiteralPath (Get-BusyFile $Root $Server) -Force -ErrorAction SilentlyContinue }
+
 # ---- Lock: one file per server. Creating it is atomic, so only one person can get it. ---------------
 function New-ServerLock {
     param([string]$Root, [string]$Server)
@@ -230,12 +247,26 @@ function Get-LockOwner {
     try { (Get-Content -LiteralPath (Get-LockFile $Root $Server) -Raw).Trim() } catch { 'unknown' }
 }
 
-function Get-PatchSet {
+# The patches in one folder, in the order they are installed
+function Get-FolderPatches {
     param([string]$Root, [string]$Folder)
     $dir = Join-Path $Root "Patches\$Folder"
     if (-not $Folder -or -not (Test-Path -LiteralPath $dir)) { return @() }
     @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Extension.ToLower() -in $PatchExtensions } | Sort-Object Name)
 }
+
+# All patches for a server: those of its OS folder first, then the Generic ones
+function Get-PatchSet {
+    param([string]$Root, [string]$Folder)
+    if (-not $Folder) { return @() }
+    @(Get-FolderPatches $Root $Folder) + @(Get-FolderPatches $Root $GenericFolder)
+}
+
+# Patch name for lists, marked when it comes from the Generic folder
+function Get-PatchLabel($PatchFile) { $PatchFile.Name + $(if ($PatchFile.Directory.Name -eq $GenericFolder) { " ($GenericFolder)" }) }
+
+# Both folders are copied to the same folder on the server, so a name may be used only once
+function Get-DuplicatePatches($Patches) { @($Patches | Group-Object Name | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name }) }
 
 # ---- Parameter file per patch: <patch name>.json next to the patch (agent.exe -> agent.json) -------
 function Get-PatchParamsFile { param($PatchFile) [IO.Path]::ChangeExtension($PatchFile.FullName, '.json') }
@@ -250,18 +281,19 @@ function Read-PatchParams {
     if ($null -eq $p.PSObject.Properties['Arguments']) { throw "$(Split-Path $file -Leaf) has no ""Arguments"" setting." }
     $name = Split-Path $file -Leaf
     if ($p.Arguments -isnot [string]) { throw "${name}: Arguments must be text between quotes, like ""/S /norestart""." }
-    $known = 'Arguments', 'SuccessExitCodes', 'RebootExitCodes', 'TimeoutMinutes', 'Verify'
+    $known = 'Arguments', 'SuccessExitCodes', 'RebootExitCodes', 'TimeoutMinutes', 'Verify', 'OnlyIf'
     $unknown = @($p.PSObject.Properties.Name | Where-Object { $_ -notin $known -and $_ -notlike '_*' })     # _help and other _names are comments
     if ($unknown) { throw "${name}: unknown setting $($unknown -join ', '). Known settings: $($known -join ', ')." }
     if ($p.PSObject.Properties['TimeoutMinutes'] -and ("$($p.TimeoutMinutes)" -notmatch '^\d{1,4}$' -or [int]$p.TimeoutMinutes -lt 1 -or [int]$p.TimeoutMinutes -gt 1440)) {
         throw "${name}: TimeoutMinutes must be a whole number from 1 to 1440."
     }
-    if ($p.PSObject.Properties['Verify']) {
-        $v = $p.Verify
-        $vHelp = 'Verify needs a File or a Program, and optionally a MinVersion, like { "Program": "My Agent*", "MinVersion": "5.2" }'
+    foreach ($check in 'Verify', 'OnlyIf') {
+        if (-not $p.PSObject.Properties[$check]) { continue }
+        $v = $p.$check
+        $vHelp = $check + ' needs a File or a Program, and optionally a MinVersion, like { "Program": "My Agent*", "MinVersion": "5.2" }'
         if ($v -isnot [System.Management.Automation.PSCustomObject]) { throw "${name}: $vHelp." }
         $vUnknown = @($v.PSObject.Properties.Name | Where-Object { $_ -notin 'File', 'Program', 'MinVersion' })
-        if ($vUnknown) { throw "${name}: unknown Verify setting $($vUnknown -join ', '). $vHelp." }
+        if ($vUnknown) { throw "${name}: unknown $check setting $($vUnknown -join ', '). $vHelp." }
         if ([bool]$v.File -eq [bool]$v.Program) { throw "${name}: $vHelp." }
         if ($v.MinVersion -and "$($v.MinVersion)" -notmatch '^\d+(\.\d+){1,3}$') { throw "${name}: MinVersion must look like ""5.2"" or ""5.2.0.1""." }
     }
@@ -358,6 +390,7 @@ function Get-ExampleParamsJson {
     "_help": "Copy this file next to a patch and give it the patch's name with .json, for example agent.exe -> agent.json. Arguments REPLACE the default silent switches; the tool adds the patch file itself. Remove the lines you don't need.",
     "_examples": "exe: /quiet /norestart  or  /S  or  /VERYSILENT /NORESTART   |   msi: /qn /norestart MYPROPERTY=1   |   msu: /quiet /norestart",
     "_verify": "Optional check after the install. Add one of these lines:  \"Verify\": { \"Program\": \"My Agent*\", \"MinVersion\": \"5.2\" }   or   \"Verify\": { \"File\": \"C:\\\\Program Files\\\\Agent\\\\agent.exe\" }",
+    "_onlyif": "Optional: only install on servers that have this program or file; other servers skip the patch. Example:  \"OnlyIf\": { \"Program\": \"Microsoft SQL Server 2019 (64-bit)\" }",
     "Arguments": "/quiet /norestart",
     "SuccessExitCodes": [0],
     "RebootExitCodes": [3010, 1641],
@@ -366,11 +399,11 @@ function Get-ExampleParamsJson {
 '@
 }
 
-# Puts exampleparams.json in every OS patch folder where it is missing. Returns the files it created.
+# Puts exampleparams.json in every patch folder where it is missing. Returns the files it created.
 function New-ExampleParamsFiles {
     param([string]$Root)
-    foreach ($os in $OsMap.Values) {
-        $dir = Join-Path $Root "Patches\$($os.Folder)"
+    foreach ($f in $PatchFolders) {
+        $dir = Join-Path $Root "Patches\$f"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $file = Join-Path $dir $ExampleParamsName
         if (-not (Test-Path -LiteralPath $file)) {
@@ -446,13 +479,36 @@ $PollInstallScript = {
     }
 }
 
-# Installers of an earlier run that are still busy (programs started from, or with a file in, the patch folder)
+# Is Windows still working on updates? Returns the program that is busy, or ''.
+# wusa.exe only runs while it installs something, so that always counts. TiWorker.exe can stay
+# open for minutes without doing anything, so look at what it does during a few seconds: processor time (in 100 ns) and disk operations.
+$WindowsBusyScript = {
+    param($seconds)
+    function Get-Work {
+        $p = @(Get-CimInstance Win32_Process -Filter "Name='TiWorker.exe'")
+        if (-not $p.Count) { return }
+        $cpu = 0; $disk = 0
+        foreach ($x in $p) { $cpu += $x.KernelModeTime + $x.UserModeTime; $disk += $x.ReadOperationCount + $x.WriteOperationCount }
+        [pscustomobject]@{ Ids = (@($p | ForEach-Object { $_.ProcessId } | Sort-Object) -join ','); Cpu = $cpu; Disk = $disk }
+    }
+    if (Get-CimInstance Win32_Process -Filter "Name='wusa.exe'") { return 'wusa' }
+    $before = Get-Work
+    if (-not $before) { return '' }
+    Start-Sleep -Seconds $seconds
+    $after = Get-Work
+    if (-not $after) { return '' }
+    if ($after.Ids -ne $before.Ids -or $after.Cpu - $before.Cpu -ge 1000000 -or $after.Disk - $before.Disk -ge 10) { 'TiWorker' } else { '' }
+}
+
+# Installers of an earlier run that are still busy (programs started from, or with a file in, the patch folder),
+# and any wusa.exe: whoever started it, Windows installs only one update at a time
 $LeftoverScript = {
     param($folder)
     $prefix = $folder.TrimEnd('\') + '\'
     Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -eq 'wusa.exe' -or
         ("$($_.ExecutablePath)".StartsWith($prefix, 'OrdinalIgnoreCase')) -or
-        ($_.Name -in 'wusa.exe', 'dism.exe', 'msiexec.exe', 'powershell.exe' -and "$($_.CommandLine)".IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        ($_.Name -in 'dism.exe', 'msiexec.exe', 'powershell.exe' -and "$($_.CommandLine)".IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
     } | ForEach-Object { "$($_.Name) (process $($_.ProcessId))" }
 }
 
@@ -476,7 +532,7 @@ $StopInstallerScript = {
     $children | Where-Object { $_.Name -ne 'conhost.exe' } | ForEach-Object { $_.Name }
 }
 
-# The optional Verify check of a patch: a file, or a program in the list of installed programs
+# The optional Verify and OnlyIf checks of a patch: a file, or a program in the list of installed programs
 $VerifyScript = {
     param($file, $program, $minVersion)
     function ConvertTo-Version([string]$Text) {
