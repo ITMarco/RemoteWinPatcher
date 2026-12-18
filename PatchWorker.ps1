@@ -30,6 +30,8 @@ $Server = $Server.Trim().ToUpper()
 Initialize-ToolFolders $Root          # Status / Logs / Patches folders, in case the window was never started here
 $cfg = Get-ToolConfig $Root
 $me = Get-UserTag
+$account = "$env:USERDOMAIN\$env:USERNAME"
+$failState = 'Failed'        # state to end in when the run fails; set to NoAccess / NoWinRM / Unreachable when we can't get in
 $taskName = 'RemotePatchInstall'
 $remoteFolder = $cfg.RemoteFolder
 if (-not $LogFile) { $LogFile = New-RunLogFile $Root $Server }
@@ -77,7 +79,10 @@ function Test-WinRMReach {
         return [pscustomobject]@{ Ok = $false; State = 'Unreachable'; Reason = 'No answer on ports 5985, 445 or 135 - server off or firewalled' }
     }
     try { Test-WSMan -ComputerName $Server -Authentication Default -ErrorAction Stop | Out-Null }
-    catch { return [pscustomobject]@{ Ok = $false; State = 'NoWinRM'; Reason = "WinRM answers but refused us: $(Get-ShortError $_)" } }
+    catch {
+        if (Test-AccessDenied $_) { return [pscustomobject]@{ Ok = $false; State = 'NoAccess'; Reason = "Access denied for ${account}: $(Get-ShortError $_)" } }
+        return [pscustomobject]@{ Ok = $false; State = 'NoWinRM'; Reason = "WinRM answers but the connection failed: $(Get-ShortError $_)" }
+    }
     [pscustomobject]@{ Ok = $true; State = ''; Reason = 'WinRM OK' }
 }
 
@@ -100,7 +105,10 @@ function Enable-WinRMRemote {
             return 'WMI/DCOM'
         }
         $problems += "WMI: Win32_Process.Create returned $($r.ReturnValue)"
-    } catch { $problems += "WMI/DCOM: $(Get-ShortError $_)" }
+    } catch {
+        if (Test-AccessDenied $_) { $script:enableDenied = $true }
+        $problems += "WMI/DCOM: $(Get-ShortError $_)"
+    }
     Write-Log "WMI/DCOM did not work ($($problems[-1])). Trying a temporary service over SMB." 'WARN'
 
     # 2. Temporary service through the Service Control Manager (port 445)
@@ -108,6 +116,7 @@ function Enable-WinRMRemote {
     try {
         & sc.exe "\\$Server" delete $svc 2>&1 | Out-Null       # left-over from an earlier attempt
         $out = & sc.exe "\\$Server" create $svc binPath= "cmd.exe /c $cmdLine" start= demand 2>&1
+        if ($LASTEXITCODE -in 5, 1326) { $script:enableDenied = $true }
         if ($LASTEXITCODE -ne 0) { throw "sc create failed: $((@($out) -join ' ').Trim())" }
         # cmd.exe is not a real service, so 'sc start' reports error 1053 after a while - the command still runs.
         & sc.exe "\\$Server" start $svc 2>&1 | Out-Null
@@ -166,15 +175,31 @@ function Copy-PatchToServer($session, $file, [string]$stepText) {
     if ($remoteSize -ne $file.Length) { throw "Copy of $($file.Name) is incomplete ($remoteSize of $($file.Length) bytes)." }
 }
 
-function Install-PatchOnServer($session, $patch, $params, [string]$stepText) {
+# Connects again after the connection dropped during an install (network problem, or the server is restarting)
+function Connect-Again([string]$stepText) {
+    if ($script:session) { try { Remove-PSSession $script:session -ErrorAction SilentlyContinue } catch { }; $script:session = $null }
+    $until = (Get-Date).AddMinutes($cfg.RebootTimeoutMinutes)
+    while ($true) {
+        Set-Status @{ Step = "$stepText - connection lost, reconnecting" }
+        try { $script:session = New-PSSession -ComputerName $Server -ErrorAction Stop; Write-Log "$stepText - connected again."; return } catch { $why = Get-ShortError $_ }
+        if ((Get-Date) -gt $until) { throw "could not connect again within $($cfg.RebootTimeoutMinutes) minutes ($why)" }
+        Start-Sleep -Seconds 15
+    }
+}
+
+# Returns ExitCode ($null when the server restarted before the installer reported one) and Rebooted.
+function Install-PatchOnServer($patch, $params, [string]$stepText) {
     $fileName = $patch.Name
+    $isWindowsUpdate = $patch.Extension -in '.msu', '.cab'
     $remotePatch = Join-Path $remoteFolder $fileName
     $command = Get-PatchCommand $patch $remotePatch $params
     $exe = $command.Exe; $arguments = $command.Arguments
-    $timeoutMinutes = if ($params -and $params.PSObject.Properties['TimeoutMinutes'] -and [int]$params.TimeoutMinutes -gt 0) { [int]$params.TimeoutMinutes } else { [int]$cfg.InstallTimeoutMinutes }
+    $timeoutMinutes = if ($params -and $params.PSObject.Properties['TimeoutMinutes']) { [int]$params.TimeoutMinutes } else { [int]$cfg.InstallTimeoutMinutes }
     Write-Log "Running: $exe $arguments   (switches: $($command.Source); timeout $timeoutMinutes min)"
 
-    Invoke-Command -Session $session -ScriptBlock {
+    # The worker handles the timeout; the task's own limit is only a safety net
+    $taskLimit = if ($isWindowsUpdate) { 1440 + $timeoutMinutes } else { $timeoutMinutes + [int]$cfg.RebootTimeoutMinutes + 10 }
+    Invoke-Command -Session $script:session -ScriptBlock {
         param($folder, $taskName, $wrapper, $exe, $arguments, $timeoutMin)
         $wrapperFile = Join-Path $folder "$taskName.ps1"
         $resultFile  = Join-Path $folder "$taskName.result.json"
@@ -187,31 +212,65 @@ function Install-PatchOnServer($session, $patch, $params, [string]$stepText) {
         $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $timeoutMin) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $taskName
-    } -ArgumentList $remoteFolder, $taskName, $PatchWrapperScript, $exe, $arguments, $timeoutMinutes
+    } -ArgumentList $remoteFolder, $taskName, $PatchWrapperScript, $exe, $arguments, $taskLimit
 
     $start = Get-Date
     $deadline = $start.AddMinutes($timeoutMinutes)
-    $resultFile = Join-Path $remoteFolder "$taskName.result.json"
-    $result = $null
+    $result = $null; $rebooted = $false; $lost = 0
+    $cleanup = $true        # false when the installer may still be running: leave its files alone
     try {
         while (-not $result) {
-            if ((Get-Date) -gt $deadline) { throw "Install of $fileName did not finish within $timeoutMinutes minutes." }
             Start-Sleep -Seconds 15
-            $result = Invoke-Command -Session $session -ScriptBlock {
-                param($f) if (Test-Path $f) { Get-Content -Raw $f | ConvertFrom-Json }
-            } -ArgumentList $resultFile
-            if (-not $result) { Set-Status @{ Step = "$stepText - installing ($([int]((Get-Date) - $start).TotalMinutes) min)" } }
+            try {
+                $poll = Invoke-Command -Session $script:session -ScriptBlock $PollInstallScript -ArgumentList $remoteFolder, $taskName -ErrorAction Stop
+                $lost = 0
+            } catch {
+                $lost++
+                Write-Log "$stepText - connection lost: $(Get-ShortError $_)" 'WARN'
+                try {
+                    if ($lost -gt 5) { throw 'the connection keeps failing' }
+                    Connect-Again $stepText
+                } catch {
+                    $cleanup = $false
+                    throw "Lost the connection while $fileName was being installed: $($_.Exception.Message). The install may still finish: check the server before trying again."
+                }
+                continue
+            }
+            if ($poll.Boot -gt $script:bootTime.AddSeconds(30)) { $rebooted = $true; $script:bootTime = $poll.Boot }
+            if ($poll.Result) { $result = $poll.Result; break }
+            if ($rebooted) { return [pscustomobject]@{ ExitCode = $null; Rebooted = $true } }
+
+            $elapsed = (Get-Date) - $start
+            if ($poll.TaskState -notin 'Running', 'Queued' -and $elapsed.TotalSeconds -gt 60) {
+                throw "The installer of $fileName stopped without an exit code (task state: $($poll.TaskState)). It may have been ended by someone or by security software."
+            }
+            if ((Get-Date) -gt $deadline) {
+                $message = "Install of $fileName did not finish within $timeoutMinutes minutes."
+                if ($isWindowsUpdate) {
+                    $cleanup = $false
+                    throw "$message It was left running, because stopping a Windows update halfway can damage Windows. Wait until it is finished before trying again."
+                }
+                $stopped = @(Invoke-Command -Session $script:session -ScriptBlock $StopInstallerScript -ArgumentList $remoteFolder, $taskName)
+                $message += if ($stopped) { " Stopped on the server: $($stopped -join ', ')." } else { ' No running installer was found to stop.' }
+                if ($patch.Extension -eq '.msi') { $message += ' Windows Installer may still be rolling back.' }
+                throw "$message Most likely it was waiting for input: check the silent switches."
+            }
+            Set-Status @{ Step = "$stepText - installing ($([int]$elapsed.TotalMinutes) min)" }
         }
     }
     finally {
-        Invoke-Command -Session $session -ScriptBlock {
-            param($folder, $taskName)
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-Item (Join-Path $folder "$taskName.*"), (Join-Path $folder 'patchjob.json') -Force -ErrorAction SilentlyContinue
-        } -ArgumentList $remoteFolder, $taskName -ErrorAction SilentlyContinue
+        if ($cleanup -and $script:session) {
+            try {
+                Invoke-Command -Session $script:session -ScriptBlock {
+                    param($folder, $taskName)
+                    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+                    Remove-Item (Join-Path $folder "$taskName.*"), (Join-Path $folder 'patchjob.json') -Force -ErrorAction SilentlyContinue
+                } -ArgumentList $remoteFolder, $taskName -ErrorAction SilentlyContinue
+            } catch { Write-Log "Could not clean up the helper files on the server: $(Get-ShortError $_)" 'WARN' }
+        }
     }
     if ($result.Error) { throw "Installer for $fileName could not start: $($result.Error)" }
-    [int]$result.ExitCode
+    [pscustomobject]@{ ExitCode = [int]$result.ExitCode; Rebooted = $rebooted }
 }
 
 function Wait-ForReboot($bootBefore) {
@@ -222,7 +281,7 @@ function Wait-ForReboot($bootBefore) {
         try {
             $s = New-PSSession -ComputerName $Server -ErrorAction Stop
             $bootNow = Invoke-Command -Session $s { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime }
-            if ($bootNow -gt $bootBefore) { return $s }
+            if ($bootNow -gt $bootBefore.AddSeconds(30)) { return $s }     # margin: the reported boot time can shift a little
             Remove-PSSession $s
         } catch { }
         Set-Status @{ Step = 'Rebooting - waiting for the server to come back' }
@@ -248,6 +307,7 @@ try {
     $reach = Test-WinRMReach
     if (-not $reach.Ok) {
         Write-Log $reach.Reason 'WARN'
+        $failState = $reach.State
         if ($Mode -eq 'Patch') { throw $reach.Reason }
         if ($Mode -eq 'Detect') {
             Set-Status @{ State = $reach.State; Step = $reach.Reason }
@@ -255,6 +315,7 @@ try {
         }
         # EnableWinRM
         if ($reach.State -eq 'Unreachable') { throw "$($reach.Reason). WinRM can only be enabled on a server that answers on port 135 (WMI) or 445 (SMB)." }
+        if ($reach.State -eq 'NoAccess') { throw "$($reach.Reason). WinRM is already on; use an account that is a local admin on this server." }
         Set-Status @{ Step = 'Enabling WinRM' }
         $how = Enable-WinRMRemote
         Set-Status @{ Step = "Enable-PSRemoting started via $how - waiting for WinRM" }
@@ -264,16 +325,24 @@ try {
             $reach = Test-WinRMReach
         } until ($reach.Ok -or (Get-Date) -gt $deadline)
         if (-not $reach.Ok) {
+            $failState = $reach.State
             throw "Enable-PSRemoting was started via $how, but WinRM is still not reachable after 2 minutes: $($reach.Reason). " +
                   'If the server network is set to Public and you are in another subnet, the Windows firewall still blocks it: fix it with a GPO, or set the network to Domain/Private.'
         }
+        $failState = 'Failed'
         Write-Log "WinRM is now enabled (via $how)." 'OK'
     } elseif ($Mode -eq 'EnableWinRM') {
         Write-Log 'WinRM already works on this server - nothing to enable.' 'OK'
     }
 
     Set-Status @{ Step = 'Connecting' }
-    $session = New-PSSession -ComputerName $Server
+    try { $session = New-PSSession -ComputerName $Server }
+    catch {
+        # The WinRM handshake also works for accounts that are not a local admin; those are refused here
+        if (-not (Test-AccessDenied $_)) { throw }
+        $failState = 'NoAccess'
+        throw "Access denied for ${account}: $(Get-ShortError $_)"
+    }
     $info = Get-OsInfo $session
     $os = $OsMap[$info.Build]
     $versionBefore = "$($info.Build).$($info.UBR)"
@@ -316,11 +385,14 @@ try {
         throw "Not enough free space on the server: $($info.FreeGB) GB free, about $needGB GB needed."
     }
 
+    $leftovers = @(Invoke-Command -Session $session -ScriptBlock $LeftoverScript -ArgumentList $remoteFolder)
+    if ($leftovers) { throw "An earlier install is still running on the server: $($leftovers -join ', '). Nothing was installed; try again when it is finished." }
+
     Invoke-Command -Session $session { param($f) New-Item -ItemType Directory -Path $f -Force | Out-Null } -ArgumentList $remoteFolder
 
     $results = New-Object System.Collections.Generic.List[string]   # remembered per patch, also in the status file
     $installed = 0; $osInstalled = 0; $installedSinceReboot = 0; $needReboot = $false
-    $kbs = @(); $rebootCount = 0; $bootTime = $info.LastBoot; $i = 0
+    $kbs = @(); $checks = @(); $rebootCount = 0; $bootTime = $info.LastBoot; $i = 0
     foreach ($p in $patches) {
         $i++
         $stepText = "Patch $i/$($patches.Count): $($p.Name)"
@@ -342,11 +414,27 @@ try {
 
         Write-Log "$stepText - installing"
         Set-Status @{ Step = "$stepText - installing" }
-        $code = Install-PatchOnServer $session $p $params $stepText
-        $status = Get-InstallStatus $code $params
+        $run = Install-PatchOnServer $p $params $stepText       # also reconnects $session when the connection drops
+        $code = $run.ExitCode
+        if ($null -eq $code) {
+            # The server restarted during the install and the exit code is lost. Only a listed KB proves it worked.
+            if (-not ($kb -and (Invoke-Command -Session $session { param($id) [bool](Get-HotFix -Id $id -ErrorAction SilentlyContinue) } -ArgumentList $kb))) {
+                $results.Add("$($p.Name): Unknown (server restarted during the install)"); Set-Status @{ PatchResults = @($results) }
+                $needReboot = $false
+                throw "The server restarted while $($p.Name) was being installed, so its result is unknown. Remaining patches skipped. Check the server before trying again."
+            }
+            Write-Log "$stepText - the server restarted during the install; $kb is listed, so it is installed." 'WARN'
+            $code = 3010
+            $status = 'SuccessRebootRequired'
+        } else { $status = Get-InstallStatus $code $params }
         $level = if ($status -eq 'Failed') { 'ERROR' } elseif ($status -like 'Success*') { 'OK' } else { 'WARN' }
         Write-Log ("{0} - {1} (exit code {2} / 0x{3:X8})" -f $stepText, $status, $code, $code) $level
-        $results.Add("$($p.Name): $status"); Set-Status @{ PatchResults = @($results) }
+        $resultText = "$($p.Name): $status"
+        if ($status -like 'Success*' -or $status -eq 'AlreadyInstalled') {
+            if ($params -and $params.PSObject.Properties['Verify']) { $checks += @{ Index = $results.Count; Name = $p.Name; Verify = $params.Verify } }
+            elseif (-not $isOsPatch) { $resultText += ' (not verified)' }      # only the installer's word for it
+        }
+        $results.Add($resultText); Set-Status @{ PatchResults = @($results) }
 
         if ($cfg.RemovePatchAfterInstall) {
             Invoke-Command -Session $session { param($f) Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } -ArgumentList (Join-Path $remoteFolder $p.Name)
@@ -355,7 +443,10 @@ try {
         if ($status -like 'Success*') { $installed++; $installedSinceReboot++; if ($isOsPatch) { $osInstalled++ } }
         if ($status -in 'SuccessRebootRequired', 'SuccessRebootInitiated') { $needReboot = $true }
 
-        if ($status -eq 'SuccessRebootInitiated') {
+        if ($run.Rebooted) {
+            Write-Log "$stepText - the server already restarted during this install." 'WARN'
+            $rebootCount++; $needReboot = $false; $installedSinceReboot = 0
+        } elseif ($status -eq 'SuccessRebootInitiated') {
             # The installer restarts the server by itself: wait until it is back, then go on with the next patch
             Write-Log "$stepText - the installer is restarting the server; waiting before the next patch." 'WARN'
             Set-Status @{ State = 'Rebooting'; Step = "$stepText - installer is restarting the server" }
@@ -379,9 +470,10 @@ try {
         Set-Status @{ State = 'Rebooting'; Step = 'Rebooting after all patches' }
         Write-Log "All $($patches.Count) patch(es) done - rebooting server."
         Invoke-Command -Session $session { shutdown.exe /r /t 10 /d p:2:17 /c 'Reboot after patch install (RemoteWinPatcher)' }
+        $needReboot = $false
         Remove-PSSession $session -ErrorAction SilentlyContinue; $session = $null
         $session = Wait-ForReboot $bootTime
-        $rebootCount++; $needReboot = $false
+        $rebootCount++
         Write-Log 'Server is back online.' 'OK'
         Set-Status @{ State = 'Running'; Step = 'Verifying after reboot' }
     }
@@ -397,12 +489,25 @@ try {
     $kbFound = @($kbs | Where-Object { Invoke-Command -Session $session { param($id) [bool](Get-HotFix -Id $id -ErrorAction SilentlyContinue) } -ArgumentList $_ })
     $kbMissing = @($kbs | Where-Object { $_ -notin $kbFound })
 
+    # The optional Verify check of each patch
+    $checkFailed = @()
+    foreach ($c in $checks) {
+        if ($needReboot) { $results[$c.Index] += ' (not checked yet: reboot first)'; continue }
+        $v = Invoke-Command -Session $session -ScriptBlock $VerifyScript -ArgumentList $c.Verify.File, $c.Verify.Program, $c.Verify.MinVersion
+        Write-Log "$($c.Name) - check $(if ($v.Ok) { 'OK' } else { 'FAILED' }): $($v.Text)" $(if ($v.Ok) { 'OK' } else { 'WARN' })
+        $results[$c.Index] += if ($v.Ok) { " (verified: $($v.Text))" } else { " (CHECK FAILED: $($v.Text))" }
+        if (-not $v.Ok) { $checkFailed += "$($c.Name): $($v.Text)" }
+    }
+
     $details = "$versionBefore -> $versionAfter; " + (@($results) -join '; ')
     if ($rebootCount) { $details += "; rebooted $rebootCount x" }
 
     if ($needReboot) {
         $finalState = 'NeedsReboot'; $step = 'Installed - the server still needs a reboot'
         $summary = "INSTALLED, REBOOT NEEDED (reboot option was $Reboot). $details"
+    } elseif ($checkFailed) {
+        $finalState = 'NotVisible'; $step = 'Installed without errors, but the check failed'
+        $summary = "CHECK FAILED: $($checkFailed -join '; '). $details"
     } elseif ($osInstalled -gt 0 -and -not $versionUp -and $kbFound.Count -eq 0) {
         $finalState = 'NotVisible'; $step = 'Installed without errors, but not visible on the server'
         $summary = "NOT VISIBLE: installed without errors, but no KB in Get-HotFix and the version did not change ($versionAfter). Check the server, e.g. DISM /Online /Get-Packages. $details"
@@ -423,12 +528,14 @@ catch {
     $msg = $_.Exception.Message
     Write-Log $msg 'ERROR'
     if ($Mode -eq 'Patch') {
+        if ($needReboot) { $msg += ' REBOOT STILL NEEDED for the patches that were installed before this.'; Set-Status @{ PendingReboot = 'True' } }
         $done = if ($results -and $results.Count) { " Results so far: $(@($results) -join '; ')" } else { '' }
-        Set-Status @{ State = 'Failed'; Step = $msg; LastResult = "FAILED: $msg$done"; LastRun = (Get-Date).ToString('s') }
+        Set-Status @{ State = $failState; Step = $msg; LastResult = "FAILED: $msg$done"; LastRun = (Get-Date).ToString('s') }
     } elseif ($Mode -eq 'EnableWinRM') {
-        Set-Status @{ State = 'NoWinRM'; Step = "Enable WinRM failed: $msg" }
+        if ($enableDenied -and $failState -eq 'NoWinRM') { $failState = 'NoAccess'; $msg = "Access denied for ${account}. $msg" }
+        Set-Status @{ State = $failState; Step = "Enable WinRM failed: $msg" }
     } else {
-        Set-Status @{ State = 'Failed'; Step = "Detection failed: $msg" }
+        Set-Status @{ State = $failState; Step = $(if ($failState -eq 'Failed') { "Detection failed: $msg" } else { $msg }) }
     }
     $exitCode = 1
 }

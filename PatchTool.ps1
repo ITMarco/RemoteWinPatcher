@@ -97,6 +97,7 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
       <Button x:Name="btnRemove" Content="Remove"/>
       <Button x:Name="btnOpenPatches" Content="Open patch folder"/>
       <Button x:Name="btnExampleParams" Content="Create example params" ToolTip="Puts a new exampleparams.json in every patch folder where it is missing"/>
+      <Button x:Name="btnProblems" Content="Access problems..." ToolTip="List of servers that could not be reached or refused the account, to copy and use with another account"/>
       <Button x:Name="btnHelp" Content="Help"/>
     </WrapPanel>
 
@@ -120,6 +121,7 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
               <DataTrigger Binding="{Binding State}" Value="Rebooting"><Setter Property="Background" Value="#FFE7B8"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Detecting"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Enabling"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NoAccess"><Setter Property="Background" Value="#F8C9DC"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="NoWinRM"><Setter Property="Background" Value="#FDDDBF"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#E8D9F2"/></DataTrigger>
               <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#E6F0FF"/></DataTrigger>
@@ -183,7 +185,7 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
 $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $ui = @{}
 foreach ($n in 'lblRoot', 'lblUser', 'txtAdd', 'btnAdd', 'btnImport', 'btnPatch', 'cmbReboot', 'txtMax', 'btnDetect', 'btnWinRM',
-               'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'btnExampleParams', 'btnHelp', 'cmbLogs',
+               'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'btnExampleParams', 'btnProblems', 'btnHelp', 'cmbLogs',
                'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary') {
     $ui[$n] = $window.FindName($n)
 }
@@ -306,7 +308,7 @@ function Update-Grid {
     $table.AcceptChanges()
 
     $parts = @("$($seen.Count) servers")
-    foreach ($k in 'Running', 'Rebooting', 'Queued', 'Done', 'NotVisible', 'NeedsReboot', 'Failed', 'Stale', 'NoWinRM', 'Unreachable') { if ($counts[$k]) { $parts += "$k`: $($counts[$k])" } }
+    foreach ($k in 'Running', 'Rebooting', 'Queued', 'Done', 'NotVisible', 'NeedsReboot', 'Failed', 'Stale', 'NoAccess', 'NoWinRM', 'Unreachable') { if ($counts[$k]) { $parts += "$k`: $($counts[$k])" } }
     $myPatch = @($script:Workers.Values | Where-Object { $_.Mode -eq 'Patch' }).Count
     $myQueue = @($script:Queue | Where-Object { $_.Mode -eq 'Patch' }).Count
     $parts += "Yours: $myPatch running, $myQueue waiting"
@@ -353,8 +355,11 @@ function Update-LogPanel([switch]$Force) {
 # Switches a patch will get, and where they come from (its .json, or the default for its type)
 function Get-PatchSwitchText($PatchFile) {
     try {
-        $c = Get-PatchCommand $PatchFile (Join-Path $cfg.RemoteFolder $PatchFile.Name) (Read-PatchParams $PatchFile)
-        "$($c.Switches)   [$($c.Source)]"
+        $params = Read-PatchParams $PatchFile
+        $c = Get-PatchCommand $PatchFile (Join-Path $cfg.RemoteFolder $PatchFile.Name) $params
+        $check = if ($params -and $params.PSObject.Properties['Verify']) { "   check: $($params.Verify.File)$($params.Verify.Program) $($params.Verify.MinVersion)".TrimEnd() }
+                 elseif ($PatchFile.Extension -in '.exe', '.msi') { '   no check after install' } else { '' }
+        "$($c.Switches)   [$($c.Source)]$check"
     } catch { "!! $($_.Exception.Message)" }
 }
 
@@ -382,20 +387,26 @@ function Add-Servers([string[]]$Text) {
     $names = @($Text | Where-Object { $_ -and $_ -notmatch '^\s*#' } | ForEach-Object { $_ -split '[,;\s]+' } |
                ForEach-Object { $_.Trim().ToUpper() } | Where-Object { $_ } | Select-Object -Unique)
     if (-not $names.Count) { return }
-    $bad = @(); $exists = @(); $added = @()
+    $bad = @(); $exists = @(); $added = @(); $recheck = @()
     foreach ($n in $names) {
         if ($n -notmatch '^[A-Z0-9][A-Z0-9.\-_]*$') { $bad += $n; continue }
-        if (Test-Path -LiteralPath (Get-StatusFile $Root $n)) { $exists += $n; continue }
+        if (Test-Path -LiteralPath (Get-StatusFile $Root $n)) {
+            # Not reachable last time: check again, now with the account of whoever adds it
+            $s = Read-ServerStatus $Root $n
+            if ($s -and $s.State -in $NoRemotingStates) { $recheck += $n } else { $exists += $n }
+            continue
+        }
         Write-ServerStatus $Root (New-ServerStatus $n)
         Write-PatchLog $Root $n "Server added by $me"
         $added += $n
     }
-    foreach ($n in $added) { Request-Detect $n | Out-Null }   # find out the OS right away
+    foreach ($n in $added + $recheck) { Request-Detect $n | Out-Null }   # find out the OS right away
     Update-Grid
     $msg = @()
+    if ($recheck) { $msg += "Already in the list, now checked again with your account: $($recheck -join ', ')" }
     if ($exists) { $msg += "Already in the list: $($exists -join ', ')" }
     if ($bad) { $msg += "Not a valid server name: $($bad -join ', ')" }
-    if ($msg) { Show-Message ($msg -join "`n") 'OK' 'Warning' | Out-Null }
+    if ($msg) { Show-Message ($msg -join "`n") 'OK' $(if ($exists -or $bad) { 'Warning' } else { 'Information' }) | Out-Null }
 }
 
 # Queues a background check: Detect (WinRM check + OS) or EnableWinRM. Returns a reason when skipped.
@@ -421,6 +432,17 @@ $ui.btnWinRM.Add_Click({ Invoke-Safe {
 
 $ui.btnAdd.Add_Click({ Invoke-Safe { Add-Servers @($ui.txtAdd.Text); $ui.txtAdd.Text = '' } })
 $ui.txtAdd.Add_KeyDown({ if ($_.Key -eq 'Return') { Invoke-Safe { Add-Servers @($ui.txtAdd.Text); $ui.txtAdd.Text = '' } } })
+
+# The box has one line: turn a pasted list (one name per line, or Excel cells) into names with spaces
+[System.Windows.DataObject]::AddPastingHandler($ui.txtAdd, [System.Windows.DataObjectPastingEventHandler]{
+    param($source, $e)
+    $text = [string]$e.DataObject.GetData([System.Windows.DataFormats]::UnicodeText)
+    if ($text -match '[\r\n\t]') {
+        $data = New-Object System.Windows.DataObject
+        $data.SetData([System.Windows.DataFormats]::UnicodeText, ($text -replace '[\r\n\t]+', ' ').Trim())
+        $e.DataObject = $data
+    }
+})
 
 $ui.btnImport.Add_Click({ Invoke-Safe {
     $dlg = New-Object Microsoft.Win32.OpenFileDialog
@@ -476,7 +498,7 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
         $s = $script:StatusCache[$srv]
         if (Test-MineBusy $srv) { $skipped += "$srv (already busy in your tool)"; continue }
         if ($s -and $s.State -eq 'NotSupported') { $skipped += "$srv (OS not supported)"; continue }
-        if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step))"; continue }
+        if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step)) - use Detect OS to check again"; continue }
         if (-not (New-ServerLock $Root $srv)) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
         Update-ServerStatus $Root $srv @{ State = 'Queued'; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
         $runLog = New-RunLogFile $Root $srv          # this run's own log file; the worker continues in it
@@ -570,6 +592,75 @@ $ui.btnExampleParams.Add_Click({ Invoke-Safe {
     Update-Library
 } })
 
+# ---- Access problems: servers to try again with another account -------------------------------------
+function Update-ProblemList {
+    $p = $script:ProblemUi
+    $states = @($NoRemotingStates | Where-Object { $p["chk$_"].IsChecked })
+    $list = @($p.All | Where-Object { $_.State -in $states })
+    $p.txtNames.Text = (@($list | ForEach-Object { $_.Server }) -join "`r`n")
+    $p.Details = (@($list | ForEach-Object { "$($_.Server)`t$($_.State)`t$($_.Step)" }) -join "`r`n")
+    $p.txtDetails.Text = (@($list | ForEach-Object { '{0,-20} {1,-12} {2}' -f $_.Server, $_.State, $_.Step }) -join "`r`n")
+    $p.lblInfo.Text = "$($list.Count) server(s)"
+    $p.btnCopy.IsEnabled = $p.btnCopyDetails.IsEnabled = $list.Count -gt 0
+}
+
+function New-ProblemWindow {
+    [xml]$x = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Access problems" Width="940" Height="560" MinWidth="640" MinHeight="380" WindowStartupLocation="CenterOwner"
+        FontFamily="Segoe UI" FontSize="13" Background="#F4F5F7">
+  <DockPanel Margin="12">
+    <StackPanel DockPanel.Dock="Top">
+      <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
+                 Text="Servers that could not be reached, or that refused the account. Copy the names, start the tool with another account, paste them in 'Add servers' and press Enter: they are checked again with that account."/>
+      <WrapPanel Margin="0,0,0,8">
+        <CheckBox x:Name="chkNoAccess" IsChecked="True" Margin="0,0,18,0"/>
+        <CheckBox x:Name="chkUnreachable" IsChecked="True" Margin="0,0,18,0"/>
+        <CheckBox x:Name="chkNoWinRM" IsChecked="True"/>
+      </WrapPanel>
+    </StackPanel>
+    <StackPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+      <WrapPanel>
+        <Button x:Name="btnCopy" Content="Copy names" FontWeight="SemiBold" Padding="12,5" Margin="0,0,6,0"/>
+        <Button x:Name="btnCopyDetails" Content="Copy with reasons" Padding="12,5" Margin="0,0,12,0"/>
+        <TextBlock x:Name="lblInfo" VerticalAlignment="Center" Foreground="#666666"/>
+      </WrapPanel>
+      <TextBlock Text="Start the tool with another account (run in a command prompt, replace DOMAIN\account):" Margin="0,12,0,4"/>
+      <TextBox x:Name="txtRunAs" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Padding="4" Background="White"/>
+    </StackPanel>
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="200"/><ColumnDefinition Width="10"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <TextBox x:Name="txtNames" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Background="White" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"/>
+      <TextBox x:Name="txtDetails" Grid.Column="2" IsReadOnly="True" FontFamily="Consolas" FontSize="12" Background="White" AcceptsReturn="True"
+               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
+    </Grid>
+  </DockPanel>
+</Window>
+"@
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $p = @{ Window = $w; Details = '' }
+    foreach ($n in 'chkNoAccess', 'chkUnreachable', 'chkNoWinRM', 'btnCopy', 'btnCopyDetails', 'lblInfo', 'txtRunAs', 'txtNames', 'txtDetails') { $p[$n] = $w.FindName($n) }
+    $p.All = @(Get-AllServerStatus $Root | Where-Object { $_.State -in $NoRemotingStates } | Sort-Object State, Server)
+    $script:ProblemUi = $p
+    $labels = @{ NoAccess = 'NoAccess - account refused'; Unreachable = 'Unreachable - no answer'; NoWinRM = 'NoWinRM - WinRM is off or fails' }
+    foreach ($state in $NoRemotingStates) {
+        $p["chk$state"].Content = "$($labels[$state]) ($(@($p.All | Where-Object { $_.State -eq $state }).Count))"
+        $p["chk$state"].Add_Click({ Invoke-Safe { Update-ProblemList } })
+    }
+    $p.txtRunAs.Text = 'runas /user:DOMAIN\account "cmd /c \"' + (Join-Path $toolDir 'Start-PatchTool.cmd') + '\""'
+    $p.btnCopy.Add_Click({ Invoke-Safe { [System.Windows.Clipboard]::SetDataObject($script:ProblemUi.txtNames.Text, $true); $script:ProblemUi.lblInfo.Text = 'Names copied' } })
+    $p.btnCopyDetails.Add_Click({ Invoke-Safe { [System.Windows.Clipboard]::SetDataObject($script:ProblemUi.Details, $true); $script:ProblemUi.lblInfo.Text = 'Names and reasons copied' } })
+    Update-ProblemList
+    $w
+}
+
+$ui.btnProblems.Add_Click({ Invoke-Safe {
+    $w = New-ProblemWindow
+    if (-not $script:ProblemUi.All.Count) { Show-Message 'No access problems: every checked server could be reached with the account used.' | Out-Null; return }
+    $w.Owner = $window
+    [void]$w.ShowDialog()
+} })
+
 $helpText = @'
 RemoteWinPatcher - quick help
 ==============================
@@ -584,7 +675,12 @@ RemoteWinPatcher - quick help
 
 2. ADD SERVERS
    Type names (comma or space separated) and press Enter, or use Import list.
-   Each server is checked right away:  Ready / NoWinRM (use "Enable WinRM") / Unreachable.
+   Each server is checked right away:  Ready / NoWinRM (use "Enable WinRM") / NoAccess / Unreachable.
+
+   SERVERS THAT NEED ANOTHER ACCOUNT
+   "Access problems..." lists every server that was unreachable or refused the account.
+   Click "Copy names", start the tool with the other account (the window shows the runas command),
+   paste the names in "Add servers" and press Enter. They are checked again with that account.
 
 3. PATCH
    Select servers, choose Reboot (IfRequired / Always / Never), click "Patch selected".
@@ -626,6 +722,16 @@ PARAMETER FILE (optional, for any patch)
    SuccessExitCodes  optional  exit codes that mean "installed"          (default 0)
    RebootExitCodes   optional  exit codes that mean "installed, reboot"  (default 3010, 1641)
    TimeoutMinutes    optional  max install time for this patch           (default from config.json)
+   Verify            optional  what must be there afterwards: a Program (installed programs list, * allowed)
+                               or a File, with an optional MinVersion
+
+   Without Verify, an .exe or .msi that reports success is shown as "not verified". Example:
+   {
+       "Arguments": "/S /norestart",
+       "Verify": { "Program": "My Agent*", "MinVersion": "5.2" }
+   }
+   Use double backslashes in a File:  "Verify": { "File": "C:\\Program Files\\Agent\\agent.exe" }
+   Misspelled or unknown settings are refused before anything is installed.
 
 STATES
    Ready        WinRM works, OS detected            Done         patched and verified
@@ -634,6 +740,7 @@ STATES
    Rebooting    waiting for the server              NeedsReboot  installed, reboot option prevented the reboot
    NoWinRM      use "Enable WinRM"                  Failed       see the log
    Unreachable  DNS / server off / firewall         Stale        no sign of life: "Release stuck server"
+   NoAccess     the account was refused: use "Access problems..."
 
 LOGS
    Logs\<SERVER>_yyyyMMdd_HHmmss.log   one new file per run, never overwritten

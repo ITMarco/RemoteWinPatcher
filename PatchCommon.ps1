@@ -1,7 +1,7 @@
 # Shared helpers for PatchTool.ps1 (the window) and PatchWorker.ps1 (does the work for one server).
 # Dot-source this file:  . (Join-Path $PSScriptRoot 'PatchCommon.ps1')
 
-$ToolVersion = '0.3'
+$ToolVersion = '0.4'
 
 # Windows build number -> OS name and the patch folder under <Root>\Patches
 $OsMap = [ordered]@{
@@ -14,7 +14,27 @@ $OsMap = [ordered]@{
 $ActiveStates = 'Queued', 'Running', 'Rebooting', 'Detecting', 'Enabling'
 
 # States in which the tool cannot reach the server over WinRM
-$NoRemotingStates = 'NoWinRM', 'Unreachable'
+$NoRemotingStates = 'NoAccess', 'NoWinRM', 'Unreachable'
+
+# True when an error means "this account may not log on / has no rights", so another account could work.
+# Looks at error codes first (they don't depend on the Windows language), then at the text.
+function Test-AccessDenied($ErrorRecord) {
+    $codes = 5, 1326, 1327, 1328, 1329, 1330, 1331, 1385, 1907, 1909,      # Win32: access denied, logon failures
+             -2147024891, -2147023570,                                     # 0x80070005, 0x8007052E
+             -2146893044, -2146893042, -2146893039                         # 0x8009030C, 0x8009030E, 0x80090311 (logon denied, no credentials, no logon server)
+    $text = ''
+    $ex = $ErrorRecord.Exception
+    while ($ex) {
+        foreach ($name in 'ErrorCode', 'NativeErrorCode', 'HResult') {
+            $prop = $ex.PSObject.Properties[$name]
+            if ($prop -and $prop.Value -is [int] -and $prop.Value -in $codes) { return $true }
+        }
+        $text += " $($ex.Message)"
+        $ex = $ex.InnerException
+    }
+    $text += " $($ErrorRecord.ErrorDetails) $($ErrorRecord.FullyQualifiedErrorId)"
+    $text -match 'AccessDenied|access is denied|logon failure|user name or password is incorrect|0x80070005|0x8007052e|0x8009030c|0x8009030e|0x80090311|Code="(5|1326)"'
+}
 
 $PatchExtensions = '.msu', '.cab', '.msi', '.exe'
 
@@ -172,6 +192,23 @@ function Read-PatchParams {
     try { $p = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json }
     catch { throw "$(Split-Path $file -Leaf) is not valid JSON: $($_.Exception.Message)" }
     if ($null -eq $p.PSObject.Properties['Arguments']) { throw "$(Split-Path $file -Leaf) has no ""Arguments"" setting." }
+    $name = Split-Path $file -Leaf
+    if ($p.Arguments -isnot [string]) { throw "${name}: Arguments must be text between quotes, like ""/S /norestart""." }
+    $known = 'Arguments', 'SuccessExitCodes', 'RebootExitCodes', 'TimeoutMinutes', 'Verify'
+    $unknown = @($p.PSObject.Properties.Name | Where-Object { $_ -notin $known -and $_ -notlike '_*' })     # _help and other _names are comments
+    if ($unknown) { throw "${name}: unknown setting $($unknown -join ', '). Known settings: $($known -join ', ')." }
+    if ($p.PSObject.Properties['TimeoutMinutes'] -and ("$($p.TimeoutMinutes)" -notmatch '^\d{1,4}$' -or [int]$p.TimeoutMinutes -lt 1 -or [int]$p.TimeoutMinutes -gt 1440)) {
+        throw "${name}: TimeoutMinutes must be a whole number from 1 to 1440."
+    }
+    if ($p.PSObject.Properties['Verify']) {
+        $v = $p.Verify
+        $vHelp = 'Verify needs a File or a Program, and optionally a MinVersion, like { "Program": "My Agent*", "MinVersion": "5.2" }'
+        if ($v -isnot [System.Management.Automation.PSCustomObject]) { throw "${name}: $vHelp." }
+        $vUnknown = @($v.PSObject.Properties.Name | Where-Object { $_ -notin 'File', 'Program', 'MinVersion' })
+        if ($vUnknown) { throw "${name}: unknown Verify setting $($vUnknown -join ', '). $vHelp." }
+        if ([bool]$v.File -eq [bool]$v.Program) { throw "${name}: $vHelp." }
+        if ($v.MinVersion -and "$($v.MinVersion)" -notmatch '^\d+(\.\d+){1,3}$') { throw "${name}: MinVersion must look like ""5.2"" or ""5.2.0.1""." }
+    }
     foreach ($k in 'SuccessExitCodes', 'RebootExitCodes') {
         if ($p.PSObject.Properties[$k] -and @($p.$k | Where-Object { "$_" -notmatch '^-?\d+$' }).Count) { throw "$(Split-Path $file -Leaf): $k must be a list of numbers, like [0, 3010]." }
     }
@@ -262,8 +299,9 @@ function Get-PatchCommand {
 function Get-ExampleParamsJson {
 @'
 {
-    "_help": "Copy this file next to a patch and give it the patch's name with .json, for example agent.exe -> agent.json. Required for .exe patches, optional for .msu/.cab/.msi. Arguments REPLACE the default silent switches; the tool adds the patch file itself. Remove the lines you don't need.",
+    "_help": "Copy this file next to a patch and give it the patch's name with .json, for example agent.exe -> agent.json. Arguments REPLACE the default silent switches; the tool adds the patch file itself. Remove the lines you don't need.",
     "_examples": "exe: /quiet /norestart  or  /S  or  /VERYSILENT /NORESTART   |   msi: /qn /norestart MYPROPERTY=1   |   msu: /quiet /norestart",
+    "_verify": "Optional check after the install. Add one of these lines:  \"Verify\": { \"Program\": \"My Agent*\", \"MinVersion\": \"5.2\" }   or   \"Verify\": { \"File\": \"C:\\\\Program Files\\\\Agent\\\\agent.exe\" }",
     "Arguments": "/quiet /norestart",
     "SuccessExitCodes": [0],
     "RebootExitCodes": [3010, 1641],
@@ -325,11 +363,86 @@ $PatchWrapperScript = @'
 $job = Get-Content -Raw -Path (Join-Path $PSScriptRoot 'patchjob.json') | ConvertFrom-Json
 $result = @{ ExitCode = -1; Error = $null }
 try {
-    $p = Start-Process -FilePath $job.Exe -ArgumentList $job.Arguments -Wait -PassThru -WindowStyle Hidden
+    $start = @{ FilePath = $job.Exe; Wait = $true; PassThru = $true; WindowStyle = 'Hidden' }
+    if ("$($job.Arguments)".Trim()) { $start.ArgumentList = $job.Arguments }
+    $p = Start-Process @start
     $result.ExitCode = $p.ExitCode
 } catch {
     $result.Error = $_.Exception.Message
 }
 $result.Finished = (Get-Date).ToString('s')
-$result | ConvertTo-Json | Set-Content -Path $job.ResultFile -Encoding UTF8
+$result | ConvertTo-Json | Set-Content -Path "$($job.ResultFile).tmp" -Encoding UTF8
+Move-Item -Path "$($job.ResultFile).tmp" -Destination $job.ResultFile -Force      # never a half-written result
 '@
+
+# ---- Script blocks that run on the server -----------------------------------------------------------
+
+# How is the install doing? The task state is read before the result, so a finished task always has its result.
+$PollInstallScript = {
+    param($folder, $taskName)
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $state = if ($task) { [string]$task.State } else { 'Missing' }
+    $file = Join-Path $folder "$taskName.result.json"
+    [pscustomobject]@{
+        TaskState = $state
+        Boot      = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        Result    = $(if (Test-Path $file) { Get-Content -Raw $file | ConvertFrom-Json })
+    }
+}
+
+# Installers of an earlier run that are still busy (programs started from, or with a file in, the patch folder)
+$LeftoverScript = {
+    param($folder)
+    $prefix = $folder.TrimEnd('\') + '\'
+    Get-CimInstance Win32_Process | Where-Object {
+        ("$($_.ExecutablePath)".StartsWith($prefix, 'OrdinalIgnoreCase')) -or
+        ($_.Name -in 'wusa.exe', 'dism.exe', 'msiexec.exe', 'powershell.exe' -and "$($_.CommandLine)".IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+    } | ForEach-Object { "$($_.Name) (process $($_.ProcessId))" }
+}
+
+# Stops a hung installer: our wrapper and every process started below it. Returns what was stopped.
+$StopInstallerScript = {
+    param($folder, $taskName)
+    $wrapper = Join-Path $folder "$taskName.ps1"
+    $all = @(Get-CimInstance Win32_Process)
+    $roots = @($all | Where-Object { $_.Name -eq 'powershell.exe' -and "$($_.CommandLine)".IndexOf($wrapper, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    $children = New-Object System.Collections.ArrayList
+    $todo = New-Object System.Collections.Queue
+    foreach ($r in $roots) { $todo.Enqueue($r) }
+    while ($todo.Count) {
+        $parent = $todo.Dequeue()
+        foreach ($c in $all) {
+            # CreationDate guards against a process id that was reused
+            if ($c.ParentProcessId -eq $parent.ProcessId -and $c.ProcessId -ne $parent.ProcessId -and $c.CreationDate -ge $parent.CreationDate) { [void]$children.Add($c); $todo.Enqueue($c) }
+        }
+    }
+    foreach ($x in @($roots) + @($children)) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }
+    $children | Where-Object { $_.Name -ne 'conhost.exe' } | ForEach-Object { $_.Name }
+}
+
+# The optional Verify check of a patch: a file, or a program in the list of installed programs
+$VerifyScript = {
+    param($file, $program, $minVersion)
+    function ConvertTo-Version([string]$Text) {
+        if ($Text -notmatch '^\s*(\d+(\.\d+){0,3})') { return $null }
+        $n = @($Matches[1] -split '\.') + '0', '0', '0', '0'
+        [version]($n[0..3] -join '.')
+    }
+    if ($file) {
+        $path = [Environment]::ExpandEnvironmentVariables($file)
+        if (-not (Test-Path -LiteralPath $path)) { return [pscustomobject]@{ Ok = $false; Text = "file $path not found" } }
+        $what = Split-Path $path -Leaf
+        $i = (Get-Item -LiteralPath $path).VersionInfo
+        $versions = @('{0}.{1}.{2}.{3}' -f $i.FileMajorPart, $i.FileMinorPart, $i.FileBuildPart, $i.FilePrivatePart)
+    } else {
+        $found = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                   Where-Object { $_.DisplayName -like $program })
+        if (-not $found.Count) { return [pscustomobject]@{ Ok = $false; Text = "program '$program' is not installed" } }
+        $what = [string]$found[0].DisplayName
+        $versions = @($found | ForEach-Object { [string]$_.DisplayVersion })
+    }
+    if (-not $minVersion) { return [pscustomobject]@{ Ok = $true; Text = "$what found" } }
+    $best = $versions | Sort-Object { ConvertTo-Version $_ } -Descending | Select-Object -First 1
+    $bestVersion = ConvertTo-Version $best
+    [pscustomobject]@{ Ok = ($null -ne $bestVersion -and $bestVersion -ge (ConvertTo-Version $minVersion)); Text = "$what version $best, needs $minVersion or newer" }
+}

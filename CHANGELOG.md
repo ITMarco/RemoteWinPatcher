@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4 - 2026-12-18
+
+- **Access problems...** button: lists all servers that were unreachable or refused the account. Copy the names, or the names with reasons, to try again with another account.
+- **New state `NoAccess`:** the server answers but refuses the account. These used to show as `NoWinRM` or `Failed`.
+- A patch run that can't reach or log on to a server now ends in `Unreachable`, `NoAccess` or `NoWinRM` instead of `Failed`.
+- Adding a server that is already in the list with one of these states checks it again with your account.
+- **Add servers** accepts a pasted list with one name per line, or cells from Excel.
+- **Stricter .json files:** unknown or misspelled settings and invalid timeouts are refused before anything is installed.
+- **`Verify` setting** in a .json: checks a program or file, and its version, after the install. Without it, a successful .exe or .msi is shown as "not verified".
+- **Hung installers** (.exe, .msi) are stopped after the timeout. Windows updates are left running, and a new run is refused until they are finished.
+- **Lost connections and unexpected restarts** during an install: the tool reconnects and picks up the result.
+- A failed run says **REBOOT STILL NEEDED** when an earlier patch in that run needs a reboot.
+
 ## 0.3 - 2026-12-14
 
 - **.exe patches** are supported, next to .msu, .cab and .msi.

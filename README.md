@@ -76,7 +76,20 @@ The **Create example params** button puts an `exampleparams.json` in every patch
 | Arguments | required | Switches for the installer. They replace the defaults. |
 | SuccessExitCodes | optional | Exit codes that mean "installed". Default: 0. |
 | RebootExitCodes | optional | Exit codes that mean "installed, reboot needed". Default: 3010, 1641. |
-| TimeoutMinutes | optional | Longest install time for this patch. Default: `InstallTimeoutMinutes` from config.json. |
+| TimeoutMinutes | optional | Longest install time for this patch, 1 to 1440. Default: `InstallTimeoutMinutes` from config.json. |
+| Verify | optional | What must be on the server afterwards: a `Program` (name in the list of installed programs, `*` allowed) or a `File`, with an optional `MinVersion`. |
+
+Some installers report success without installing anything. Without `Verify`, a successful .exe or .msi is therefore shown as **not verified**. Examples:
+
+```json
+{ "Arguments": "/S /norestart", "Verify": { "Program": "My Agent*", "MinVersion": "5.2" } }
+```
+
+```json
+{ "Arguments": "/S /norestart", "Verify": { "File": "C:\\Program Files\\Agent\\agent.exe" } }
+```
+
+Unknown or misspelled settings are refused before anything is installed. Names that start with `_` are comments.
 
 If an installer restarts the server by itself (exit code 1641), the tool waits for the server to come back, then continues with the remaining patches.
 
@@ -84,9 +97,16 @@ If an installer restarts the server by itself (exit code 1641), the tool waits f
 
 - **Add servers:** type one or more names (separated by commas or spaces) and press Enter, or import a text file with **Import list...**. In the background, each new server gets a quick check right away:
   - **Unreachable** (purple): the name isn't in DNS, or the server doesn't answer on ports 5985, 445 or 135. It is switched off or firewalled.
-  - **NoWinRM** (orange): the server answers, but WinRM (port 5985) is closed or refuses your account.
+  - **NoAccess** (pink): the server answers, but refuses your account. Try another account (see **Access problems** below).
+  - **NoWinRM** (orange): the server answers, but WinRM (port 5985) is closed or doesn't work.
   - **Ready**: WinRM works and the OS has been detected.
 - **Enable WinRM:** for servers marked NoWinRM, on any OS. The tool runs `Enable-PSRemoting` on the server, first through WMI (DCOM) and, if that is blocked, through a temporary service over SMB (the way PsExec works, with nothing extra to install). It then waits until WinRM answers and detects the OS.
+- **Access problems...:** a list of all servers that were unreachable or refused the account, to copy and try again with another account:
+  1. Tick which kinds you want (NoAccess, Unreachable, NoWinRM) and click **Copy names**. **Copy with reasons** adds the state and the error, separated by tabs, for example for Excel.
+  2. Start the tool with the other account. In a command prompt: `runas /user:DOMAIN\account "cmd /c \"\\fs01\patching\Start-PatchTool.cmd\""` (the window shows this command with your own path).
+  3. Paste the names in **Add servers** and press Enter. Servers that are already in the list with one of these states are checked again, now with the new account.
+
+  The other account needs read/write access to the share. Start from a `\\server\share` path: a mapped drive letter usually doesn't exist for the other account.
 - **Patch selected:** select servers and pick a reboot option (IfRequired / Always / Never). The tool shows which patches each server will get, and asks you to confirm.
 - **Max at once:** sets how many servers *your* tool patches at the same time.
 - **Log panel:** select one server to see its newest log. Older runs are in the list above the log.
@@ -108,7 +128,8 @@ Results after a patch run:
 - **Done**: installed and verified. A Windows update counts as verified when its KB shows in `Get-HotFix` **or** the Windows version went up. `Get-HotFix` doesn't list every update.
 - **NotVisible** (yellow): installed without errors, but the KB isn't listed and the version didn't change. Check the server, for example with `DISM /Online /Get-Packages`.
 - **NeedsReboot** (light blue): installed, but the server still needs a reboot because of the reboot option you chose.
-- **Failed**: see the log. The status lists which patches were done before the failure.
+- **NotVisible** is also used when the `Verify` check of a patch fails. The result then says **CHECK FAILED** and why.
+- **Failed**: see the log. The status lists which patches were done before the failure, and says **REBOOT STILL NEEDED** when one of those needs a reboot.
 
 ## Logs
 
@@ -227,12 +248,12 @@ The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulativ
 2. **Start.** When a slot is free (**Max at once**), the window starts `PatchWorker.ps1 -Mode Patch -LockTaken -LogFile <file>`.
 3. **WinRM check.** DNS lookup, TCP 5985 (2.5 s timeout), then `Test-WSMan -Authentication Default`. If the check fails, the run stops.
 4. **Connect and detect.** `New-PSSession`, then the OS, build/UBR, free space on the drive of `RemoteFolder`, and whether a reboot is pending (the CBS `RebootPending` and WU `RebootRequired` registry keys).
-5. **Pre-flight.** Every patch in the OS folder is checked: its `.json` must be valid, have `Arguments`, and have numeric exit codes. The switches are worked out and logged. If any patch has a problem, **nothing** is installed.
+5. **Pre-flight.** Every patch in the OS folder is checked: its `.json` must be valid, have `Arguments`, and have no unknown settings or invalid values. The switches are worked out and logged. If any patch has a problem, **nothing** is installed.
 6. **Disk check.** About 2 × (the largest patch, or all patches when `RemovePatchAfterInstall` is false) + `MinFreeSpaceGB` must be free.
 7. **For each patch, in name order:**
    - If the file name contains `KBnnnnnnn` and `Get-HotFix` already lists it, the patch is skipped (**AlreadyInstalled**).
    - **Copy** with `Copy-Item -ToSession`, in a background job. Progress (MB copied) is reported every 10 s, and the size is checked afterwards.
-   - **Install** through a scheduled task running as SYSTEM (see *Remote execution*). The result is polled every 15 s, up to the timeout.
+   - **Install** through a scheduled task running as SYSTEM (see *Remote execution*). The result is polled every 15 s, up to the timeout (see *When something goes wrong during an install*).
    - The exit code is turned into a result (see *Exit codes*) and saved in `PatchResults`.
    - The copied file is deleted (`RemovePatchAfterInstall`).
    - **Failed**: the run stops. The remaining patches are skipped and there is no reboot.
@@ -253,11 +274,24 @@ The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulativ
    - `RemotePatchInstall.ps1`: the wrapper script,
    - `patchjob.json`: the program, arguments and result file,
    - and clears any old `RemotePatchInstall.result.json`.
-2. registers the scheduled task **`RemotePatchInstall`** as `SYSTEM` (highest privileges), with an execution limit equal to the patch timeout, and starts it.
+2. registers the scheduled task **`RemotePatchInstall`** as `SYSTEM` (highest privileges), and starts it. The worker handles the timeout; the task's own, longer limit is only a safety net.
 3. The wrapper runs `Start-Process <exe> <arguments> -Wait` and writes `{ ExitCode, Error, Finished }` to `RemotePatchInstall.result.json`.
 4. The worker polls that file every 15 s. Afterwards it removes the task and the helper files, whether the install worked or not.
 
 The patch itself runs **as SYSTEM**, with no desktop. An installer that waits for user input hangs until its timeout, which is why the silent switches matter.
+
+### When something goes wrong during an install
+
+| What happens | What the tool does |
+|---|---|
+| Unknown exit code | **Failed**, remaining patches skipped, no reboot. |
+| .exe or .msi doesn't finish in time | The installer and everything it started are stopped, and the result names them. An .msi may still be rolling back. |
+| .msu or .cab doesn't finish in time | **Failed**, but it is left running: stopping a Windows update halfway can damage Windows. |
+| An earlier install is still running | A new run is refused before anything is installed. It names the processes. |
+| Connection lost | The worker reconnects, for up to `RebootTimeoutMinutes`, and picks up the result. If that fails: **Failed**, with the warning that the install may still finish. |
+| Server restarts during the install, exit code known | Counts as the reboot. The remaining patches continue. |
+| Server restarts during the install, exit code lost | Continues only if `Get-HotFix` lists the KB. Otherwise **Failed**: result unknown. |
+| The installer disappears without an exit code | **Failed** after about a minute. |
 
 ### Silent switches: how they are chosen
 
@@ -297,10 +331,10 @@ The result is cached per file (path + size + date). The library panel and the pa
 
 ### Verification
 
-Only **.msu and .cab** patches are verified. For .msi and .exe, the exit code decides.
+**.msu and .cab** patches are always verified. An **.exe or .msi** is only verified with a `Verify` setting in its `.json`; without it, the result says *not verified*. The check runs at the end, after the reboot, and reads the file version or the installed programs in the registry (64-bit and 32-bit, for all users).
 
 - **Done** when at least one KB from the file names is listed by `Get-HotFix`, **or** the UBR went up (same build).
-- **NotVisible** when an .msu/.cab was installed without errors, but no KB is listed **and** the UBR didn't change.
+- **NotVisible** when an .msu/.cab was installed without errors, but no KB is listed **and** the UBR didn't change, or when a `Verify` check failed.
 - **NeedsReboot** when a patch asked for a reboot but the reboot option prevented it. Verification then waits for a later run.
 - If the version went up but a KB isn't listed, the result is **Done** with a note, because `Get-HotFix` (`Win32_QuickFixEngineering`) doesn't list every update.
 
@@ -312,7 +346,8 @@ Only **.msu and .cab** patches are verified. For .msi and .exe, the exit code de
 | Detecting | light yellow | WinRM check / OS detection queued or running | yes |
 | Enabling | light yellow | Enable WinRM queued or running | yes |
 | Ready | white | WinRM works, OS known | |
-| NoWinRM | orange | the server answers, but WinRM is closed or refuses your account | |
+| NoAccess | pink | the server answers, but refuses the account (wrong rights or login) | |
+| NoWinRM | orange | the server answers, but WinRM is closed or doesn't work | |
 | Unreachable | purple | not in DNS, or no answer on 5985/445/135 | |
 | NotSupported | grey | OS is not 2019/2022/2025 | |
 | Queued | blue | waiting for a free slot in someone's window | yes |
@@ -361,7 +396,10 @@ Writes go to a temporary file first, which is then swapped in with `File.Replace
 - DNS lookup fails: **Unreachable**.
 - Port 5985 closed and 445 or 135 open: **NoWinRM**.
 - 5985, 445 and 135 all closed: **Unreachable**.
-- 5985 open but `Test-WSMan -Authentication Default` fails: **NoWinRM**, with the error.
+- 5985 open but `Test-WSMan -Authentication Default` or `New-PSSession` is refused: **NoAccess**, with the account and the error. An account that isn't a local admin often passes the first and is refused at the second.
+- 5985 open but `Test-WSMan` fails for another reason: **NoWinRM**, with the error.
+
+"Refused" is recognised by `Test-AccessDenied` in `PatchCommon.ps1`, by error code first (such as 5 and 1326), then by the error text. A patch run that can't get in ends in NoAccess, NoWinRM or Unreachable, with the reason in `LastResult`. **Failed** means it went wrong in another way.
 
 **Enable WinRM** runs this on the server:
 `Enable-PSRemoting -Force -SkipNetworkProfileCheck; Set-Service WinRM -StartupType Automatic; Start-Service WinRM`
@@ -451,12 +489,16 @@ gh release create v<version> .\dist\RemoteWinPatcher-<version>.zip --title "Remo
 | **Unreachable**: name not found in DNS | Check the name; use the FQDN. |
 | **Unreachable**: no answer on 5985/445/135 | The server is off, or its firewall blocks everything from your PC. |
 | **NoWinRM**: port 5985 closed | Use **Enable WinRM**, or set WinRM via GPO. |
-| **NoWinRM**: WinRM refused us | Your account isn't a local admin, or Kerberos fails (an IP or alias instead of the server name, or not in the domain). |
+| **NoAccess**: access denied | Your account isn't a local admin on the server, or is locked or expired. Use **Access problems...** to try another account. |
+| **NoWinRM**: the connection failed | Often Kerberos: an IP or alias instead of the server name, or the server isn't in the domain. |
 | Enable WinRM: "RPC server is unavailable" twice | WMI (135) and SMB (445) are both blocked from your PC. Enable WinRM through a GPO or on the console. |
 | Enable WinRM worked, but still NoWinRM | The firewall rule only allows your subnet (Public profile). Use a GPO, or set the network to Domain/Private. |
 | "Not enough free space" | Free up space on the server, or set `RemoteFolder` to a drive with room. |
 | "Patch folder not ready" | A `.json` is invalid, has no `Arguments`, or has non-numeric exit codes. The message names the file. |
 | Install hangs until the timeout | The installer waits for input: wrong silent switches. Add or fix the `.json`, and test the switches by hand on one server. |
+| "unknown setting ..." in a `.json` | A typo, or a setting that doesn't exist. The message lists the valid ones. |
+| "An earlier install is still running" | Wait until it is finished. If it hangs, look at the named processes on the server. |
+| CHECK FAILED | The installer reported success, but the program or file isn't there or is too old. Check the switches and the `Verify` setting. |
 | Failed with exit code 0x80240017 | NotApplicable: wrong patch for this OS, or it's superseded. For Server 2025, check that the checkpoint update comes first (name order). |
 | **NotVisible** | Run `DISM /Online /Get-Packages` or check *Installed updates* on the server. Check that the right patch is in the right folder. |
 | **Stale** | The PC running the worker was shut down or lost the share. Check the server, use **Release stuck server**, and run it again. |
