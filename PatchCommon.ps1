@@ -1,7 +1,13 @@
 # Shared helpers for PatchTool.ps1 (the window) and PatchWorker.ps1 (does the work for one server).
 # Dot-source this file:  . (Join-Path $PSScriptRoot 'PatchCommon.ps1')
 
-$ToolVersion = '0.4'
+$ToolVersion = '0.5'
+
+# Started from PowerShell 7, Windows PowerShell inherits its module folders and then fails to load some of
+# its own modules (such as the one that protects passwords). Put our own module folder first.
+if ($PSVersionTable.PSVersion.Major -lt 6 -and -not $env:PSModulePath.StartsWith("$PSHOME\Modules;", [StringComparison]::OrdinalIgnoreCase)) {
+    $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
+}
 
 # Windows build number -> OS name and the patch folder under <Root>\Patches
 $OsMap = [ordered]@{
@@ -54,6 +60,7 @@ function Get-DefaultConfig {
         RemovePatchAfterInstall = $true               # delete the copied patch from the server after installing
         MinFreeSpaceGB          = 5                   # free space to keep on the server's drive on top of the patch
         DetectParallel          = 10                  # how many OS detections run at once
+        NeverReboot             = @()                 # extra servers the tool must never reboot (see Get-ProtectedServers)
     }
 }
 
@@ -74,6 +81,55 @@ function Get-ToolConfig {
         foreach ($p in $json.PSObject.Properties) { $cfg[$p.Name] = $p.Value }
     }
     [pscustomobject]$cfg
+}
+
+# ---- Servers the tool must never reboot ------------------------------------------------------------
+# A reboot of the computer the tool runs on would kill every patch run started there.
+function Get-ShortName([string]$Name) {
+    $n = "$Name".Trim().ToUpper()
+    if ($n -match '^\d{1,3}(\.\d{1,3}){3}$' -or $n.Contains(':')) { return $n }      # IP address
+    $n = ($n -split '\.')[0]
+    if ($n.Length -gt 15) { $n.Substring(0, 15) } else { $n }                        # Windows cuts computer names at 15
+}
+
+# Remembers that the tool is used on this computer (window and worker both call this)
+function Register-ToolHost([string]$Root) {
+    $file = Join-Path $Root "Status\$([Environment]::MachineName.ToUpper()).toolhost"
+    [IO.File]::WriteAllText($file, "$(Get-UserTag) $((Get-Date).ToString('s'))")
+}
+
+# Names of the server that holds the data folder, or nothing when the folder is on this computer
+function Get-ShareHost([string]$Root) {
+    $path = $Root
+    if ($path -match '^([A-Za-z]:)') { $path = [string](Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($Matches[1])'").ProviderName }   # mapped drive
+    if ($path -notmatch '^\\\\([^\\?.][^\\]*)\\') { return }
+    $name = $Matches[1]
+    $name
+    try { [System.Net.Dns]::GetHostEntry($name).HostName } catch { }                 # real name behind an alias
+}
+
+# Short name -> why it is protected
+function Get-ProtectedServers([string]$Root, $Config) {
+    $list = [ordered]@{}
+    $list[(Get-ShortName ([Environment]::MachineName))] = 'the tool is running on it'
+    foreach ($n in @(Get-ShareHost $Root)) { if ($n) { $k = Get-ShortName $n; if (-not $list.Contains($k)) { $list[$k] = "it holds the tool's shared folder" } } }
+    foreach ($f in @(Get-ChildItem -LiteralPath (Join-Path $Root 'Status') -Filter '*.toolhost' -File -ErrorAction Stop)) {
+        $k = Get-ShortName $f.BaseName; if (-not $list.Contains($k)) { $list[$k] = 'the tool is used on it' }
+    }
+    foreach ($n in @($Config.NeverReboot)) { if ($n) { $k = Get-ShortName $n; if (-not $list.Contains($k)) { $list[$k] = 'it is in NeverReboot in config.json' } } }
+    $list
+}
+
+# Why a server may not be rebooted, or '' when it may
+function Get-ProtectionReason([string]$Root, $Config, [string[]]$Names) {
+    $list = Get-ProtectedServers $Root $Config
+    foreach ($n in $Names) { if ($n -and $list.Contains((Get-ShortName $n))) { return [string]$list[(Get-ShortName $n)] } }
+    ''
+}
+
+# Do these switches keep the installer from restarting the server by itself?
+function Test-NoRestartSwitch([string]$Switches) {
+    $Switches -match 'no-?restart|no-?reboot|REBOOT="?R' -and $Switches -notmatch 'force-?restart|force-?reboot|REBOOT="?F'
 }
 
 function Get-StatusFile { param([string]$Root, [string]$Server) Join-Path $Root ("Status\{0}.json" -f $Server.ToUpper()) }

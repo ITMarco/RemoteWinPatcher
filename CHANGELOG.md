@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5 - 2026-12-18
+
+- **The patching server is never rebooted by the tool.** That covers the computer the tool runs on, the server with its shared folder, every computer the tool was started on, and names in `NeverReboot` in config.json. Patches without a "no restart" switch are refused there.
+- **Use other credentials...:** right-click one or more servers to check and patch them with another account. The password is not saved, and is tried on one server first.
+- **Readable WinRM errors** instead of XML.
+- **Calmer colours:** red for unreachable, light blue for queued, light orange for being patched, light green for done, light yellow for needs attention, light pink for failed.
+- **Copy server names** in the right-click menu.
+
 ## 0.4 - 2026-12-18
 
 - **Access problems...** button: lists all servers that were unreachable or refused the account. Copy the names, or the names with reasons, to try again with another account.

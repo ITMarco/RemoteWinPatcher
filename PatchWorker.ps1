@@ -19,7 +19,8 @@ param(
     [ValidateSet('Detect', 'Patch', 'EnableWinRM')][string]$Mode = 'Detect',
     [ValidateSet('Always', 'IfRequired', 'Never')][string]$Reboot = 'IfRequired',
     [switch]$LockTaken,     # the window already took the server's lock
-    [string]$LogFile        # log file of this run (the window creates it when queueing); new one if empty
+    [string]$LogFile,       # log file of this run (the window creates it when queueing); new one if empty
+    [pscredential]$Credential   # other account for the server; by hand: -Credential (Get-Credential)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +32,18 @@ Initialize-ToolFolders $Root          # Status / Logs / Patches folders, in case
 $cfg = Get-ToolConfig $Root
 $me = Get-UserTag
 $account = "$env:USERDOMAIN\$env:USERNAME"
+# The window hands over other credentials as "user|password encrypted by Windows for this user on this PC".
+# It is removed from the environment right away, so nothing we start inherits it.
+$credProblem = ''
+if (-not $Credential -and $env:RWP_CREDENTIAL) {
+    try {
+        $credUser, $credSecret = $env:RWP_CREDENTIAL -split '\|', 2
+        $Credential = New-Object System.Management.Automation.PSCredential($credUser, (ConvertTo-SecureString $credSecret))
+    } catch { $credProblem = "Could not read the other credentials: $($_.Exception.Message)" }
+}
+$env:RWP_CREDENTIAL = $null
+$auth = @{}                  # added to every command that connects to the server
+if ($Credential) { $auth.Credential = $Credential; $account = $Credential.UserName }
 $failState = 'Failed'        # state to end in when the run fails; set to NoAccess / NoWinRM / Unreachable when we can't get in
 $taskName = 'RemotePatchInstall'
 $remoteFolder = $cfg.RemoteFolder
@@ -52,7 +65,13 @@ function Set-Status([hashtable]$Set) {
 }
 
 function Get-ShortError($err) {
-    $m = (($err.Exception.Message -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
+    $text = $err.Exception.Message
+    # WinRM errors can be XML: keep only the text of the (innermost) message
+    if ($text -match '<f:WSManFault') {
+        $parts = @([regex]::Matches($text, '(?s)<f:Message>(.*?)</f:Message>') | ForEach-Object { ($_.Groups[1].Value -replace '<[^>]+>', ' ' -replace '\s+', ' ').Trim() } | Where-Object { $_ })
+        if ($parts) { $text = [System.Net.WebUtility]::HtmlDecode($parts[0]) }
+    }
+    $m = (($text -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
     if ($m.Length -gt 220) { $m = $m.Substring(0, 220) + '...' }
     $m
 }
@@ -78,7 +97,7 @@ function Test-WinRMReach {
         }
         return [pscustomobject]@{ Ok = $false; State = 'Unreachable'; Reason = 'No answer on ports 5985, 445 or 135 - server off or firewalled' }
     }
-    try { Test-WSMan -ComputerName $Server -Authentication Default -ErrorAction Stop | Out-Null }
+    try { Test-WSMan -ComputerName $Server -Authentication Default @auth -ErrorAction Stop | Out-Null }
     catch {
         if (Test-AccessDenied $_) { return [pscustomobject]@{ Ok = $false; State = 'NoAccess'; Reason = "Access denied for ${account}: $(Get-ShortError $_)" } }
         return [pscustomobject]@{ Ok = $false; State = 'NoWinRM'; Reason = "WinRM answers but the connection failed: $(Get-ShortError $_)" }
@@ -96,7 +115,7 @@ function Enable-WinRMRemote {
 
     # 1. WMI over DCOM (port 135 + dynamic RPC ports)
     try {
-        $cim = New-CimSession -ComputerName $Server -SessionOption (New-CimSessionOption -Protocol Dcom) -OperationTimeoutSec 30 -ErrorAction Stop
+        $cim = New-CimSession -ComputerName $Server @auth -SessionOption (New-CimSessionOption -Protocol Dcom) -OperationTimeoutSec 30 -ErrorAction Stop
         try {
             $r = Invoke-CimMethod -CimSession $cim -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine } -ErrorAction Stop
         } finally { Remove-CimSession $cim -ErrorAction SilentlyContinue }
@@ -109,6 +128,8 @@ function Enable-WinRMRemote {
         if (Test-AccessDenied $_) { $script:enableDenied = $true }
         $problems += "WMI/DCOM: $(Get-ShortError $_)"
     }
+    # sc.exe can only use our own login, so this way is not possible with other credentials
+    if ($Credential) { throw "Could not start Enable-PSRemoting on the server as $account. $($problems -join ' | ')" }
     Write-Log "WMI/DCOM did not work ($($problems[-1])). Trying a temporary service over SMB." 'WARN'
 
     # 2. Temporary service through the Service Control Manager (port 445)
@@ -139,6 +160,7 @@ function Get-OsInfo($session) {
         $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'"
         [pscustomobject]@{
             Caption       = $os.Caption
+            Name          = [string]$os.CSName       # its real name, also when we connected with an alias or IP address
             Build         = [string]$os.BuildNumber
             UBR           = [string]$cv.UBR
             LastBoot      = $os.LastBootUpTime
@@ -152,11 +174,12 @@ function Get-OsInfo($session) {
 function Copy-PatchToServer($session, $file, [string]$stepText) {
     # Copy in a background job so we can keep reporting progress (and stay "alive") during big copies
     $job = Start-Job -ScriptBlock {
-        param($computer, $src, $dst)
+        param($computer, $src, $dst, $cred)
+        $auth = if ($cred) { @{ Credential = $cred } } else { @{} }
         $ErrorActionPreference = 'Stop'
-        $s = New-PSSession -ComputerName $computer
+        $s = New-PSSession -ComputerName $computer @auth
         try { Copy-Item -LiteralPath $src -Destination $dst -ToSession $s -Force } finally { Remove-PSSession $s }
-    } -ArgumentList $Server, $file.FullName, $remoteFolder
+    } -ArgumentList $Server, $file.FullName, $remoteFolder, $Credential
 
     $remoteFile = Join-Path $remoteFolder $file.Name
     $totalMB = [math]::Round($file.Length / 1MB)
@@ -175,13 +198,21 @@ function Copy-PatchToServer($session, $file, [string]$stepText) {
     if ($remoteSize -ne $file.Length) { throw "Copy of $($file.Name) is incomplete ($remoteSize of $($file.Length) bytes)." }
 }
 
+# Why this server may not be rebooted, or '' when it may. When this can't be checked, the answer is: not.
+function Get-NeverRebootReason {
+    try {
+        if (-not $script:remoteName) { return 'its real computer name could not be read' }
+        Get-ProtectionReason $Root (Get-ToolConfig $Root) @($script:remoteName, $Server)
+    } catch { "could not check if this is a patching server: $(Get-ShortError $_)" }
+}
+
 # Connects again after the connection dropped during an install (network problem, or the server is restarting)
 function Connect-Again([string]$stepText) {
     if ($script:session) { try { Remove-PSSession $script:session -ErrorAction SilentlyContinue } catch { }; $script:session = $null }
     $until = (Get-Date).AddMinutes($cfg.RebootTimeoutMinutes)
     while ($true) {
         Set-Status @{ Step = "$stepText - connection lost, reconnecting" }
-        try { $script:session = New-PSSession -ComputerName $Server -ErrorAction Stop; Write-Log "$stepText - connected again."; return } catch { $why = Get-ShortError $_ }
+        try { $script:session = New-PSSession -ComputerName $Server @auth -ErrorAction Stop; Write-Log "$stepText - connected again."; return } catch { $why = Get-ShortError $_ }
         if ((Get-Date) -gt $until) { throw "could not connect again within $($cfg.RebootTimeoutMinutes) minutes ($why)" }
         Start-Sleep -Seconds 15
     }
@@ -279,7 +310,7 @@ function Wait-ForReboot($bootBefore) {
     while ($true) {
         if ((Get-Date) -gt $deadline) { throw "Server did not come back within $($cfg.RebootTimeoutMinutes) minutes after the reboot." }
         try {
-            $s = New-PSSession -ComputerName $Server -ErrorAction Stop
+            $s = New-PSSession -ComputerName $Server @auth -ErrorAction Stop
             $bootNow = Invoke-Command -Session $s { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime }
             if ($bootNow -gt $bootBefore.AddSeconds(30)) { return $s }     # margin: the reported boot time can shift a little
             Remove-PSSession $s
@@ -292,6 +323,8 @@ function Wait-ForReboot($bootBefore) {
 # ===================================================================================================
 $session = $null
 $ownLock = $LockTaken.IsPresent
+$remoteName = ''
+try { Register-ToolHost $Root } catch { Write-Log "Could not register this computer as a patching server: $($_.Exception.Message)" 'WARN' }
 try {
     if ($Mode -eq 'Patch' -and -not $ownLock) {
         if (-not (New-ServerLock $Root $Server)) { throw "Server is locked by $(Get-LockOwner $Root $Server)" }
@@ -300,8 +333,9 @@ try {
 
     $startState = switch ($Mode) { 'Patch' { 'Running' } 'EnableWinRM' { 'Enabling' } default { 'Detecting' } }
     Set-Status @{ State = $startState; Step = 'Checking WinRM'; Owner = $me }
-    if ($Mode -eq 'Patch') { Write-Log "=== Patch started (reboot: $Reboot) on $env:COMPUTERNAME ===" }
-    else { Write-Log "=== $Mode started on $env:COMPUTERNAME ===" }
+    if ($Mode -eq 'Patch') { Write-Log "=== Patch started (reboot: $Reboot) on $env:COMPUTERNAME as $account ===" }
+    else { Write-Log "=== $Mode started on $env:COMPUTERNAME as $account ===" }
+    if ($credProblem) { throw $credProblem }
 
     # ---- Can we reach the server over WinRM? ----------------------------------------------------------
     $reach = Test-WinRMReach
@@ -336,7 +370,7 @@ try {
     }
 
     Set-Status @{ Step = 'Connecting' }
-    try { $session = New-PSSession -ComputerName $Server }
+    try { $session = New-PSSession -ComputerName $Server @auth }
     catch {
         # The WinRM handshake also works for accounts that are not a local admin; those are refused here
         if (-not (Test-AccessDenied $_)) { throw }
@@ -344,12 +378,14 @@ try {
         throw "Access denied for ${account}: $(Get-ShortError $_)"
     }
     $info = Get-OsInfo $session
+    $remoteName = $info.Name
+    $neverReboot = Get-NeverRebootReason
     $os = $OsMap[$info.Build]
     $versionBefore = "$($info.Build).$($info.UBR)"
     $osName = if ($os) { $os.Name } else { $info.Caption }
     $folder = if ($os) { $os.Folder } else { '' }
     Set-Status @{ OS = $osName; Build = $info.Build; Version = $versionBefore; PatchFolder = $folder
-                  PendingReboot = [string]$info.PendingReboot; FreeGB = [string]$info.FreeGB }
+                  PendingReboot = [string]$info.PendingReboot; FreeGB = [string]$info.FreeGB; NeverReboot = $neverReboot }
     Write-Log "Detected: $($info.Caption), version $versionBefore, $($info.FreeGB) GB free, reboot pending: $($info.PendingReboot)"
 
     if (-not $os) {
@@ -358,7 +394,7 @@ try {
         return
     }
     if ($Mode -ne 'Patch') {
-        Set-Status @{ State = 'Ready'; Step = "Detected (patch folder Patches\$folder)" }
+        Set-Status @{ State = 'Ready'; Step = "Detected (patch folder Patches\$folder)$(if ($Credential) { " as $account" })$(if ($neverReboot) { " - never rebooted: $neverReboot" })" }
         return
     }
 
@@ -370,11 +406,19 @@ try {
     # Check every patch and its .json before anything is copied or installed
     $problems = @($patches | ForEach-Object { Test-PatchReady $_ } | Where-Object { $_ })
     if ($problems) { throw ('Patch folder not ready, nothing was installed: ' + ($problems -join ' | ')) }
-    $paramsByName = @{}
+    if ($neverReboot) {
+        Write-Log "This server is never rebooted by the tool ($neverReboot). Reboot option $Reboot is ignored." 'WARN'
+        $Reboot = 'Never'
+    }
+    $paramsByName = @{}; $mayRestart = @()
     foreach ($p in $patches) {
         $paramsByName[$p.Name] = Read-PatchParams $p
         $c = Get-PatchCommand $p (Join-Path $remoteFolder $p.Name) $paramsByName[$p.Name]
         Write-Log "  $($p.Name): switches '$($c.Switches)' ($($c.Source))"
+        if (-not (Test-NoRestartSwitch $c.Switches)) { $mayRestart += $p.Name }
+    }
+    if ($neverReboot -and $mayRestart) {
+        throw "Nothing was installed: this server must never be rebooted automatically ($neverReboot), and these patches have no 'no restart' switch, so they could restart it themselves: $($mayRestart -join ', '). Install them by hand, or add the switch in their .json."
     }
     Set-Status @{ PatchResults = @() }
     if ($info.PendingReboot) { Write-Log 'Server already had a reboot pending before patching.' 'WARN' }
@@ -466,6 +510,11 @@ try {
         'IfRequired' { $needReboot }
         'Never'      { $false }
     }
+    # Checked again right before the only reboot command in this tool
+    if ($doReboot -and ($why = Get-NeverRebootReason)) {
+        $neverReboot = $why; $doReboot = $false
+        Write-Log "Reboot NOT done: $why." 'WARN'
+    }
     if ($doReboot) {
         Set-Status @{ State = 'Rebooting'; Step = 'Rebooting after all patches' }
         Write-Log "All $($patches.Count) patch(es) done - rebooting server."
@@ -505,6 +554,10 @@ try {
     if ($needReboot) {
         $finalState = 'NeedsReboot'; $step = 'Installed - the server still needs a reboot'
         $summary = "INSTALLED, REBOOT NEEDED (reboot option was $Reboot). $details"
+        if ($neverReboot) {
+            $step = "Installed - reboot it yourself; never rebooted by the tool: $neverReboot"
+            $summary = "INSTALLED, REBOOT IT YOURSELF (never rebooted by the tool: $neverReboot). $details"
+        }
     } elseif ($checkFailed) {
         $finalState = 'NotVisible'; $step = 'Installed without errors, but the check failed'
         $summary = "CHECK FAILED: $($checkFailed -join '; '). $details"

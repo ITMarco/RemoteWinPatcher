@@ -96,11 +96,16 @@ If an installer restarts the server by itself (exit code 1641), the tool waits f
 ## Using it
 
 - **Add servers:** type one or more names (separated by commas or spaces) and press Enter, or import a text file with **Import list...**. In the background, each new server gets a quick check right away:
-  - **Unreachable** (purple): the name isn't in DNS, or the server doesn't answer on ports 5985, 445 or 135. It is switched off or firewalled.
-  - **NoAccess** (pink): the server answers, but refuses your account. Try another account (see **Access problems** below).
-  - **NoWinRM** (orange): the server answers, but WinRM (port 5985) is closed or doesn't work.
+  - **Unreachable** (red): the name isn't in DNS, or the server doesn't answer on ports 5985, 445 or 135. It is switched off or firewalled.
+  - **NoAccess** (light yellow): the server answers, but refuses your account. Right-click it and choose **Use other credentials...**.
+  - **NoWinRM** (light yellow): the server answers, but WinRM (port 5985) is closed or doesn't work.
   - **Ready**: WinRM works and the OS has been detected.
 - **Enable WinRM:** for servers marked NoWinRM, on any OS. The tool runs `Enable-PSRemoting` on the server, first through WMI (DCOM) and, if that is blocked, through a temporary service over SMB (the way PsExec works, with nothing extra to install). It then waits until WinRM answers and detects the OS.
+- **Use other credentials...** (right-click on one or more servers): enter another account for those servers.
+  - They are checked with that account. **Patch selected** and **Enable WinRM** use it too, until you close the window.
+  - The password is not saved or logged.
+  - With several servers it is tried on one first. If it is refused, the tool asks before trying the next one, so a typo can't lock the account.
+  - **Use my own account again** goes back to your own login.
 - **Access problems...:** a list of all servers that were unreachable or refused the account, to copy and try again with another account:
   1. Tick which kinds you want (NoAccess, Unreachable, NoWinRM) and click **Copy names**. **Copy with reasons** adds the state and the error, separated by tabs, for example for Excel.
   2. Start the tool with the other account. In a command prompt: `runas /user:DOMAIN\account "cmd /c \"\\fs01\patching\Start-PatchTool.cmd\""` (the window shows this command with your own path).
@@ -126,8 +131,8 @@ For each server, the tool:
 
 Results after a patch run:
 - **Done**: installed and verified. A Windows update counts as verified when its KB shows in `Get-HotFix` **or** the Windows version went up. `Get-HotFix` doesn't list every update.
-- **NotVisible** (yellow): installed without errors, but the KB isn't listed and the version didn't change. Check the server, for example with `DISM /Online /Get-Packages`.
-- **NeedsReboot** (light blue): installed, but the server still needs a reboot because of the reboot option you chose.
+- **NotVisible** (light yellow): installed without errors, but the KB isn't listed and the version didn't change. Check the server, for example with `DISM /Online /Get-Packages`.
+- **NeedsReboot** (light yellow): installed, but the server still needs a reboot because of the reboot option you chose.
 - **NotVisible** is also used when the `Verify` check of a patch fails. The result then says **CHECK FAILED** and why.
 - **Failed**: see the log. The status lists which patches were done before the failure, and says **REBOOT STILL NEEDED** when one of those needs a reboot.
 
@@ -180,6 +185,7 @@ The technical details are under [Locks and working together](#locks-and-working-
 | RemovePatchAfterInstall | true | Delete the copied patch from the server after installing it. |
 | MinFreeSpaceGB | 5 | Free space to keep on the server on top of what the patch needs. |
 | DetectParallel | 10 | How many WinRM checks / OS detections run at the same time. |
+| NeverReboot | (empty) | Extra servers the tool must never reboot, for example `["SRV01", "SRV02"]`. See *Servers that are never rebooted*. |
 
 ## Requirements
 
@@ -258,7 +264,7 @@ The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulativ
    - The copied file is deleted (`RemovePatchAfterInstall`).
    - **Failed**: the run stops. The remaining patches are skipped and there is no reboot.
    - **1641** (the installer restarts the server itself): the worker waits for the reboot, reconnects, and continues with the next patch.
-8. **One reboot at the end**, depending on the reboot option:
+8. **One reboot at the end**, depending on the reboot option. Servers that are never rebooted (see below) are skipped:
    - *Always*: when anything was installed since the last restart.
    - *IfRequired*: when a patch returned a reboot code (3010, or what the `.json` says).
    - *Never*: no reboot.
@@ -279,6 +285,23 @@ The **Version** column is `<build>.<UBR>`, for example `20348.3091`. A cumulativ
 4. The worker polls that file every 15 s. Afterwards it removes the task and the helper files, whether the install worked or not.
 
 The patch itself runs **as SYSTEM**, with no desktop. An installer that waits for user input hangs until its timeout, which is why the silent switches matter.
+
+### Servers that are never rebooted
+
+A reboot of the computer the tool runs on would end every patch run started there. The tool therefore never reboots these servers, whatever reboot option you choose:
+
+- the computer the tool is running on,
+- the server that holds the tool's shared folder,
+- every computer the tool was ever started on (`Status\<PC>.toolhost`; delete that file when the computer is no longer used for patching),
+- the names in `NeverReboot` in `config.json`.
+
+How it works:
+- After connecting, the server is asked for its real name, so an alias or IP address makes no difference.
+- The check runs at the start and again right before the reboot command, the only one in the tool. If it can't be checked, the server is not rebooted.
+- Patches without a "no restart" switch (such as `/norestart` or `REBOOT=ReallySuppress`) are refused on these servers before anything is installed, because their installer could restart the server itself. This includes NSIS installers with the default `/S`.
+- The server ends as **NeedsReboot** when a reboot is needed. Reboot it yourself when it suits.
+
+What the tool can't prevent: an installer that ignores its own "no restart" switch, and reboots by Windows Update, a GPO or another tool. If the shared folder is on a DFS path, add the real file servers to `NeverReboot`: the tool can't see them behind the DFS name. `legacy\Invoke-RemotePatch.ps1` does **not** have this protection.
 
 ### When something goes wrong during an install
 
@@ -343,23 +366,23 @@ The result is cached per file (path + size + date). The library panel and the pa
 | State | Colour | Meaning | Active* |
 |---|---|---|---|
 | New | white | just added | |
-| Detecting | light yellow | WinRM check / OS detection queued or running | yes |
-| Enabling | light yellow | Enable WinRM queued or running | yes |
+| Detecting | white | WinRM check / OS detection queued or running | yes |
+| Enabling | white | Enable WinRM queued or running | yes |
 | Ready | white | WinRM works, OS known | |
-| NoAccess | pink | the server answers, but refuses the account (wrong rights or login) | |
-| NoWinRM | orange | the server answers, but WinRM is closed or doesn't work | |
-| Unreachable | purple | not in DNS, or no answer on 5985/445/135 | |
-| NotSupported | grey | OS is not 2019/2022/2025 | |
-| Queued | blue | waiting for a free slot in someone's window | yes |
-| Running | yellow | copying / installing / verifying | yes |
-| Rebooting | orange-yellow | waiting for the server to come back | yes |
-| Done | green | finished and verified | |
-| NotVisible | yellow | installed, but not visible on the server | |
-| NeedsReboot | light blue | installed, reboot still needed | |
-| Failed | red | see `LastResult` and the log | |
-| Cancelled | grey | removed from the queue before it started | |
-| Released | grey | an admin released a stuck server | |
-| Stale | darker red | *shown only*: an active state with no sign of life for `StaleMinutes` | |
+| NoAccess | light yellow | the server answers, but refuses the account (wrong rights or login) | |
+| NoWinRM | light yellow | the server answers, but WinRM is closed or doesn't work | |
+| Unreachable | red, white letters | not in DNS, or no answer on 5985/445/135 | |
+| NotSupported | white | OS is not 2019/2022/2025 | |
+| Queued | light blue | waiting for a free slot in someone's window | yes |
+| Running | light orange | copying / installing / verifying | yes |
+| Rebooting | light orange | waiting for the server to come back | yes |
+| Done | light green | finished and verified | |
+| NotVisible | light yellow | installed, but not visible on the server | |
+| NeedsReboot | light yellow | installed, reboot still needed | |
+| Failed | light pink | see `LastResult` and the log | |
+| Cancelled | white | removed from the queue before it started | |
+| Released | white | an admin released a stuck server | |
+| Stale | light pink | *shown only*: an active state with no sign of life for `StaleMinutes` | |
 
 \* Active states have a heartbeat. Workers update it every 10–15 s while they wait; the window updates it every 60 s for its queued servers.
 
@@ -428,7 +451,10 @@ The command is sent Base64-encoded, so no quoting problems.
 ### Security notes
 
 - **Whatever is in `Patches\` runs as SYSTEM on your servers.** Allow write access to the `Patches` folder (and the tool's `.ps1` files) only for the people who may deploy patches. Everyone else gets read-only.
-- The tool doesn't store passwords. It uses the Windows login of the admin running it.
+- The tool uses the Windows login of the admin running it, unless you enter other credentials for a server.
+- Other credentials are kept in the window's memory only. They go to the worker process through its environment, with the password encrypted by Windows (DPAPI) for your account on your PC, and the worker removes them from there right away. They are never written to the share, a log or the command line.
+- With other credentials, **Enable WinRM** only uses WMI/DCOM: the SMB way can only use your own login.
+- For an account in a domain yours doesn't trust, or a local account, Windows may refuse the connection because of **TrustedHosts**. The tool doesn't change that setting.
 - WinRM over HTTP (5985) is encrypted by Kerberos in a domain. The tool doesn't change TrustedHosts and doesn't use CredSSP.
 - Status and log files contain server names, user names and results. Keep the share internal.
 
@@ -448,6 +474,7 @@ The command is sent Base64-encoded, so no quoting problems.
 | -Reboot | IfRequired (default), Always, Never | Patch mode only |
 | -LockTaken | switch | the window already holds the lock. Without it, the worker takes the lock itself. |
 | -LogFile | path | log file to continue in; without it, a new one is created |
+| -Credential | credential | other account for the server: `-Credential (Get-Credential)` |
 
 Exit code: 0 = finished (also for NotSupported/Unreachable during detection), 1 = failed.
 
@@ -505,6 +532,8 @@ gh release create v<version> .\dist\RemoteWinPatcher-<version>.zip --title "Remo
 | `10-...` installed before `2-...` | Name order is text order: use `01-`, `02-` ... |
 
 ## Legacy script
+
+> This older script can reboot any server you give it, including the one you run it on. Its default is to always reboot.
 
 `legacy\Invoke-RemotePatch.ps1` is the earlier single-script version. It has no window and you choose the patch yourself:
 

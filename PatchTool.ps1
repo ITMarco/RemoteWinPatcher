@@ -33,6 +33,7 @@ try {
     $Root = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
     Initialize-ToolFolders $Root
     $cfg = Get-ToolConfig $Root
+    try { Register-ToolHost $Root } catch { }        # this computer is never rebooted by anyone's tool
 } catch {
     [System.Windows.MessageBox]::Show("Could not start the RemoteWinPatcher:`n`n$($_.Exception.Message)", 'RemoteWinPatcher', 'OK', 'Error') | Out-Null
     exit 1
@@ -75,7 +76,7 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
       </Grid.ColumnDefinitions>
       <TextBlock Text="Add servers:" VerticalAlignment="Center" Margin="0,0,8,6"/>
       <TextBox x:Name="txtAdd" Grid.Column="1" Padding="4" Margin="0,0,6,6" VerticalContentAlignment="Center"
-               ToolTip="One or more server names, separated by comma or space. Press Enter to add. The OS is detected right away."/>
+               ToolTip="One or more server names, separated by comma, semicolon, space or new line. Press Enter to add. The OS is detected right away."/>
       <Button x:Name="btnAdd" Grid.Column="2" Content="Add"/>
       <Button x:Name="btnImport" Grid.Column="3" Content="Import list..." Margin="0,0,0,6"/>
     </Grid>
@@ -114,25 +115,29 @@ $workerScript = Join-Path $toolDir 'PatchWorker.ps1'
       <DataGrid x:Name="grid" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Extended"
                 CanUserAddRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal"
                 HorizontalGridLinesBrush="#E5E5E5" Background="White" BorderBrush="#D0D0D0" RowHeight="26">
+        <DataGrid.ContextMenu>
+          <ContextMenu>
+            <MenuItem x:Name="mnuCred" Header="Use other credentials..."/>
+            <MenuItem x:Name="mnuForget" Header="Use my own account again"/>
+            <Separator/>
+            <MenuItem x:Name="mnuCopy" Header="Copy server names"/>
+          </ContextMenu>
+        </DataGrid.ContextMenu>
         <DataGrid.RowStyle>
           <Style TargetType="DataGridRow">
             <Style.Triggers>
-              <DataTrigger Binding="{Binding State}" Value="Running"><Setter Property="Background" Value="#FFF4CE"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Rebooting"><Setter Property="Background" Value="#FFE7B8"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Detecting"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Enabling"><Setter Property="Background" Value="#FFF9E6"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NoAccess"><Setter Property="Background" Value="#F8C9DC"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NoWinRM"><Setter Property="Background" Value="#FDDDBF"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#E8D9F2"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#E6F0FF"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Done"><Setter Property="Background" Value="#E3F4E5"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NotVisible"><Setter Property="Background" Value="#F7E98E"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NeedsReboot"><Setter Property="Background" Value="#CFE8F7"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Failed"><Setter Property="Background" Value="#FBE0DE"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Stale"><Setter Property="Background" Value="#F6C9C4"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="NotSupported"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Cancelled"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
-              <DataTrigger Binding="{Binding State}" Value="Released"><Setter Property="Background" Value="#EEEEEE"/></DataTrigger>
+              <!-- Soft colours only; states that need nothing stay white -->
+              <DataTrigger Binding="{Binding State}" Value="Unreachable"><Setter Property="Background" Value="#C75C5C"/><Setter Property="Foreground" Value="White"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Queued"><Setter Property="Background" Value="#DCEBFA"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Running"><Setter Property="Background" Value="#FFE8CC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Rebooting"><Setter Property="Background" Value="#FFE8CC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Done"><Setter Property="Background" Value="#E1F3E3"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Failed"><Setter Property="Background" Value="#FBE3E3"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="Stale"><Setter Property="Background" Value="#FBE3E3"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NoAccess"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NoWinRM"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NotVisible"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
+              <DataTrigger Binding="{Binding State}" Value="NeedsReboot"><Setter Property="Background" Value="#FFF8DC"/></DataTrigger>
             </Style.Triggers>
           </Style>
         </DataGrid.RowStyle>
@@ -186,7 +191,7 @@ $window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader
 $ui = @{}
 foreach ($n in 'lblRoot', 'lblUser', 'txtAdd', 'btnAdd', 'btnImport', 'btnPatch', 'cmbReboot', 'txtMax', 'btnDetect', 'btnWinRM',
                'btnCancel', 'btnUnlock', 'btnRemove', 'btnOpenPatches', 'btnExampleParams', 'btnProblems', 'btnHelp', 'cmbLogs',
-               'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary') {
+               'txtStatusBar', 'grid', 'lblLog', 'txtLog', 'txtLibrary', 'mnuCred', 'mnuForget', 'mnuCopy') {
     $ui[$n] = $window.FindName($n)
 }
 
@@ -200,6 +205,8 @@ $ui.grid.ItemsSource = $table.DefaultView
 $script:Queue = New-Object System.Collections.ArrayList     # items: Server, Mode (Patch/Detect), Reboot
 $script:Workers = @{}                                      # server -> @{ Process; Mode }
 $script:StatusCache = @{}
+$script:Credentials = @{}       # server -> other credentials; only in memory, gone when the window closes
+$script:CredTrial = $null       # other credentials being tried on one server before they are used on more
 $script:LastQueueHeartbeat = Get-Date
 $script:LibraryRefreshed = [datetime]::MinValue
 $script:LogShown = @{ Server = ''; File = ''; Length = -1; Count = -1 }
@@ -240,9 +247,85 @@ function Start-Worker([string]$Server, [string]$Mode, [string]$Reboot = 'IfRequi
                  '-File', "`"$workerScript`"", '-Root', "`"$Root`"", '-Server', $Server, '-Mode', $Mode, '-Reboot', $Reboot)
     if ($Mode -eq 'Patch') { $argList += '-LockTaken' }
     if ($LogFile) { $argList += @('-LogFile', "`"$LogFile`"") }
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
+    # Other credentials go to the worker through its environment, with the password encrypted by Windows (DPAPI)
+    $cred = $script:Credentials[$Server]
+    if ($cred) { $env:RWP_CREDENTIAL = "$($cred.UserName)|$(ConvertFrom-SecureString $cred.Password)" }
+    try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru }
+    finally { $env:RWP_CREDENTIAL = $null }
     $null = $p.Handle        # keeps the exit code readable after the process ends
     $script:Workers[$Server] = @{ Process = $p; Mode = $Mode; LogFile = $LogFile }
+}
+
+# ---- Other credentials -----------------------------------------------------------------------------
+# They are tried on ONE server first. A wrong password tried on many servers at once could lock the account.
+function Start-CredentialTrial([string[]]$Servers, $Credential) {
+    $left = @($Servers)
+    while ($left.Count) {
+        $first = $left[0]; $left = @($left | Select-Object -Skip 1)
+        if ((Test-MineBusy $first) -or (Test-ServerLock $Root $first)) { continue }
+        $script:Credentials[$first] = $Credential
+        $script:CredTrial = @{ Current = $first; Left = $left; Credential = $Credential }
+        Request-Detect $first | Out-Null
+        return
+    }
+    $script:CredTrial = $null
+}
+
+# When the trial server is done: use the credentials on the other servers, or ask first when they were refused
+function Update-CredentialTrial {
+    $t = $script:CredTrial
+    if (-not $t -or (Test-MineBusy $t.Current)) { return }
+    $script:CredTrial = $null
+    $s = Read-ServerStatus $Root $t.Current
+    $state = if ($s) { [string]$s.State } else { 'Cancelled' }
+    if ($state -eq 'NoAccess') { $script:Credentials.Remove($t.Current) }
+    if (-not $t.Left.Count -or $state -eq 'Cancelled') { return }
+    if ($state -in 'Ready', 'NotSupported') {
+        foreach ($srv in $t.Left) {
+            if ((Test-MineBusy $srv) -or (Test-ServerLock $Root $srv)) { continue }
+            $script:Credentials[$srv] = $t.Credential
+            Request-Detect $srv | Out-Null
+        }
+        return
+    }
+    if ($state -eq 'NoAccess') {
+        $answer = Show-Message ("$($t.Credential.UserName) was refused on $($t.Current).`n`n$($s.Step)`n`nTry the next server anyway? Still to do: $($t.Left -join ', ')`n`nChoose No if the password may be wrong: repeated attempts can lock the account.") 'YesNo' 'Warning'
+        if ([string]$answer -ne 'Yes') { return }
+    }
+    Start-CredentialTrial $t.Left $t.Credential      # this server could not test the password: try the next one
+}
+
+function New-CredentialWindow([string[]]$Servers) {
+    [xml]$x = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Use other credentials" Width="460" SizeToContent="Height" ResizeMode="NoResize" WindowStartupLocation="CenterOwner"
+        FontFamily="Segoe UI" FontSize="13" Background="#F4F5F7">
+  <StackPanel Margin="16">
+    <TextBlock x:Name="lblFor" TextWrapping="Wrap" Margin="0,0,0,12"/>
+    <TextBlock Text="Account (DOMAIN\account or account@domain)" Margin="0,0,0,4"/>
+    <TextBox x:Name="txtUser" Padding="4" Margin="0,0,0,10"/>
+    <TextBlock Text="Password" Margin="0,0,0,4"/>
+    <PasswordBox x:Name="txtPassword" Padding="4" Margin="0,0,0,10"/>
+    <TextBlock TextWrapping="Wrap" Foreground="#666666" Margin="0,0,0,14"
+               Text="Used for checking, patching and Enable WinRM on these servers until you close RemoteWinPatcher. The password is not saved or logged."/>
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+      <Button x:Name="btnOk" Content="Use and check" IsDefault="True" IsEnabled="False" Padding="12,5" Margin="0,0,6,0"/>
+      <Button Content="Cancel" IsCancel="True" Padding="12,5" MinWidth="80"/>
+    </StackPanel>
+  </StackPanel>
+</Window>
+"@
+    $w = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $script:CredUi = @{ Window = $w }
+    foreach ($n in 'lblFor', 'txtUser', 'txtPassword', 'btnOk') { $script:CredUi[$n] = $w.FindName($n) }
+    $names = if ($Servers.Count -gt 8) { "$(($Servers | Select-Object -First 8) -join ', ') and $($Servers.Count - 8) more" } else { $Servers -join ', ' }
+    $script:CredUi.lblFor.Text = "For: $names" + $(if ($Servers.Count -gt 1) { "`nTried on one server first, then on the others." } else { '' })
+    $check = { $script:CredUi.btnOk.IsEnabled = [bool]$script:CredUi.txtUser.Text.Trim() -and $script:CredUi.txtPassword.SecurePassword.Length -gt 0 }
+    $script:CredUi.txtUser.Add_TextChanged($check)
+    $script:CredUi.txtPassword.Add_PasswordChanged($check)
+    $script:CredUi.btnOk.Add_Click({ $script:CredUi.Window.DialogResult = $true })
+    [void]$script:CredUi.txtUser.Focus()
+    $w
 }
 
 # ---- Queue: start background workers while there are free slots ------------------------------------
@@ -260,6 +343,8 @@ function Invoke-QueueStep {
             if ($w.Mode -eq 'Patch') { Remove-ServerLock $Root $srv }
         }
     }
+
+    Update-CredentialTrial
 
     $max = 0
     if (-not [int]::TryParse($ui.txtMax.Text, [ref]$max) -or $max -lt 1) { $max = 1 }
@@ -489,6 +574,15 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
         }
         $lines += ''
     }
+    $other = @($sel | Where-Object { $script:Credentials.ContainsKey($_) } | ForEach-Object { "$_ ($($script:Credentials[$_].UserName))" })
+    if ($other) { $lines += "With other credentials: $($other -join ', ')" }
+    $never = Get-ProtectedServers $Root (Get-ToolConfig $Root)      # looked up once, not per server
+    $protected = @(foreach ($srv in $sel) {
+        $why = [string]$never[(Get-ShortName $srv)]
+        if (-not $why) { $why = [string]$script:StatusCache[$srv].NeverReboot }
+        if ($why) { "   $srv ($why)" }
+    })
+    if ($protected) { $lines += "NOT REBOOTED, whatever you choose:"; $lines += $protected }
     $note = if ($blocked) { "`n!! A patch has a problem: those servers will stop before installing anything." } else { '' }
     $answer = Show-Message ("Patch {0} server(s)?   Reboot: {1} (once, after all patches of a server)`n`n{2}{3}" -f $sel.Count, $reboot, ($lines -join "`n").TrimEnd(), $note) 'YesNo' 'Question'
     if ([string]$answer -ne 'Yes') { return }
@@ -498,7 +592,7 @@ $ui.btnPatch.Add_Click({ Invoke-Safe {
         $s = $script:StatusCache[$srv]
         if (Test-MineBusy $srv) { $skipped += "$srv (already busy in your tool)"; continue }
         if ($s -and $s.State -eq 'NotSupported') { $skipped += "$srv (OS not supported)"; continue }
-        if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step)) - use Detect OS to check again"; continue }
+        if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step)) - use Detect OS to check again, or right-click for other credentials"; continue }
         if (-not (New-ServerLock $Root $srv)) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
         Update-ServerStatus $Root $srv @{ State = 'Queued'; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
         $runLog = New-RunLogFile $Root $srv          # this run's own log file; the worker continues in it
@@ -566,6 +660,7 @@ $ui.btnRemove.Add_Click({ Invoke-Safe {
         if ([string]$answer -eq 'Yes') {
             foreach ($srv in $targets) {
                 Remove-Item -LiteralPath (Get-StatusFile $Root $srv) -Force -ErrorAction SilentlyContinue
+                $script:Credentials.Remove($srv)
                 Write-PatchLog $Root $srv "Removed from the list by $me"
             }
         }
@@ -575,6 +670,43 @@ $ui.btnRemove.Add_Click({ Invoke-Safe {
 } })
 
 $ui.btnOpenPatches.Add_Click({ Invoke-Safe { Start-Process explorer.exe -ArgumentList "`"$(Join-Path $Root 'Patches')`"" } })
+# Right-click on a server that is not selected selects it first
+$ui.grid.Add_PreviewMouseRightButtonDown({
+    try {
+        $o = $_.OriginalSource
+        while ($o -and $o -isnot [System.Windows.Controls.DataGridRow]) { $o = [System.Windows.Media.VisualTreeHelper]::GetParent($o) }
+        if ($o -and -not $o.IsSelected) { $ui.grid.SelectedItems.Clear(); $o.IsSelected = $true }
+    } catch { }
+})
+$ui.grid.Add_ContextMenuOpening({
+    $sel = @(Get-SelectedServers)
+    if (-not $sel.Count) { $_.Handled = $true; return }
+    $ui.mnuForget.IsEnabled = @($sel | Where-Object { $script:Credentials.ContainsKey($_) }).Count -gt 0
+})
+$ui.mnuCred.Add_Click({ Invoke-Safe {
+    if ($script:CredTrial) { Show-Message "Still checking other credentials on $($script:CredTrial.Current). Try again in a moment." | Out-Null; return }
+    $sel = @(Get-SelectedServers)
+    $free = @($sel | Where-Object { -not (Test-MineBusy $_) -and -not (Test-ServerLock $Root $_) })
+    if (-not $free.Count) { Show-Message 'The selected servers are busy. Try again when they are finished.' | Out-Null; return }
+    $w = New-CredentialWindow $free
+    $w.Owner = $window
+    if (-not $w.ShowDialog()) { return }
+    $cred = New-Object System.Management.Automation.PSCredential($script:CredUi.txtUser.Text.Trim(), $script:CredUi.txtPassword.SecurePassword)
+    $script:CredUi = $null
+    Start-CredentialTrial $free $cred
+    Invoke-QueueStep; Update-Grid
+} })
+$ui.mnuForget.Add_Click({ Invoke-Safe {
+    $skipped = @(foreach ($srv in @(Get-SelectedServers | Where-Object { $script:Credentials.ContainsKey($_) })) {
+        if (Test-MineBusy $srv) { "$srv (busy)"; continue }
+        $script:Credentials.Remove($srv)
+        Request-Detect $srv
+    }) | Where-Object { $_ }
+    Invoke-QueueStep; Update-Grid
+    if ($skipped) { Show-Message ("Not changed:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
+} })
+$ui.mnuCopy.Add_Click({ Invoke-Safe { [System.Windows.Clipboard]::SetDataObject((@(Get-SelectedServers) -join "`r`n"), $true) } })
+
 $ui.grid.Add_SelectionChanged({ try { Update-LogPanel -Force } catch { } })
 $ui.cmbLogs.Add_SelectionChanged({
     if ($script:Updating) { return }
@@ -612,7 +744,7 @@ function New-ProblemWindow {
   <DockPanel Margin="12">
     <StackPanel DockPanel.Dock="Top">
       <TextBlock TextWrapping="Wrap" Margin="0,0,0,8"
-                 Text="Servers that could not be reached, or that refused the account. Copy the names, start the tool with another account, paste them in 'Add servers' and press Enter: they are checked again with that account."/>
+                 Text="Servers that could not be reached, or that refused the account. Copy the names, start the tool with another account, paste them in 'Add servers' and press Enter: they are checked again with that account. Or select the servers in the main window, right-click and choose 'Use other credentials...'."/>
       <WrapPanel Margin="0,0,0,8">
         <CheckBox x:Name="chkNoAccess" IsChecked="True" Margin="0,0,18,0"/>
         <CheckBox x:Name="chkUnreachable" IsChecked="True" Margin="0,0,18,0"/>
@@ -674,10 +806,15 @@ RemoteWinPatcher - quick help
    Use leading zeros (01, 02 ... 10): name order is text order, so 10-x sorts before 2-x.
 
 2. ADD SERVERS
-   Type names (comma or space separated) and press Enter, or use Import list.
+   Type or paste names (separated by comma, semicolon, space or new line) and press Enter, or use Import list.
    Each server is checked right away:  Ready / NoWinRM (use "Enable WinRM") / NoAccess / Unreachable.
 
    SERVERS THAT NEED ANOTHER ACCOUNT
+   Select them, right-click, "Use other credentials...". They are checked with that account, and
+   Patch selected and Enable WinRM use it too, until you close the window. The password is not
+   saved or logged. With several servers it is tried on one first, so a typo can't lock the account.
+
+   Or run the whole tool with another account:
    "Access problems..." lists every server that was unreachable or refused the account.
    Click "Copy names", start the tool with the other account (the window shows the runas command),
    paste the names in "Add servers" and press Enter. They are checked again with that account.
@@ -686,6 +823,12 @@ RemoteWinPatcher - quick help
    Select servers, choose Reboot (IfRequired / Always / Never), click "Patch selected".
    The confirmation shows every patch with the switches it will get.
    Per server: all patches are installed one after the other, then ONE reboot at the end.
+
+   NEVER REBOOTED BY THE TOOL, whatever you choose: the computer the tool runs on, the server that
+   holds its shared folder, every computer the tool was started on, and names you add in config.json:
+       "NeverReboot": ["SRV01", "SRV02"]
+   They end as NeedsReboot, so you can reboot them yourself. Patches without a "no restart" switch
+   are refused there, because their installer could restart the server by itself.
 
 DEFAULT SWITCHES (used when a patch has NO .json file)
    .msu  wusa.exe "<file>" /quiet /norestart
@@ -740,7 +883,7 @@ STATES
    Rebooting    waiting for the server              NeedsReboot  installed, reboot option prevented the reboot
    NoWinRM      use "Enable WinRM"                  Failed       see the log
    Unreachable  DNS / server off / firewall         Stale        no sign of life: "Release stuck server"
-   NoAccess     the account was refused: use "Access problems..."
+   NoAccess     the account was refused: right-click, "Use other credentials..."
 
 LOGS
    Logs\<SERVER>_yyyyMMdd_HHmmss.log   one new file per run, never overwritten
