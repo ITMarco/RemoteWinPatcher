@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 - 2026-12-18
+
+- **Fixed: "locked by" your own name, while nothing was running.** If a run could not be queued, for example because you may not change a status file that a colleague made, the lock stayed behind. It is now removed again.
+- A lock of your own that was left behind, for example after your PC restarted during a run, is cleared by itself. A lock of someone else never is.
+- Clear messages when your account may not change a colleague's status file, when a run can't be started, and when a lock seems to be left behind.
+- Reading the shared files no longer gets in the way of someone who is replacing or removing them.
+
 ## 0.6 - 2026-12-18
 
 - **Generic patch folder:** patches in `Patches\Generic` go to every server, after the patches of its own OS. For example .NET, SQL Server or agent updates.

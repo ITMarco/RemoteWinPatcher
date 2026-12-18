@@ -1,7 +1,7 @@
 # Shared helpers for PatchTool.ps1 (the window) and PatchWorker.ps1 (does the work for one server).
 # Dot-source this file:  . (Join-Path $PSScriptRoot 'PatchCommon.ps1')
 
-$ToolVersion = '0.6'
+$ToolVersion = '0.6.1'
 
 # Started from PowerShell 7, Windows PowerShell inherits its module folders and then fails to load some of
 # its own modules (such as the one that protects passwords). Put our own module folder first.
@@ -177,13 +177,19 @@ function New-ServerStatus {
     }
 }
 
+# Reads a file without getting in the way of someone who replaces or deletes it at that moment
+function Read-SharedText([string]$File) {
+    $fs = [IO.File]::Open($File, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try { (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Close() }
+}
+
 function Read-ServerStatus {
     param([string]$Root, [string]$Server)
     $file = Get-StatusFile $Root $Server
     for ($i = 0; $i -lt 5; $i++) {
         try {
             if (-not (Test-Path -LiteralPath $file)) { return $null }
-            return ([IO.File]::ReadAllText($file) | ConvertFrom-Json)
+            return (Read-SharedText $file | ConvertFrom-Json)
         } catch { Start-Sleep -Milliseconds 200 }   # file is being replaced right now; try again
     }
     $null
@@ -196,11 +202,15 @@ function Write-SharedJson([string]$file, $Data) {
     [IO.File]::WriteAllText($tmp, ($Data | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))
     for ($i = 0; $i -lt 10; $i++) {
         try {
-            if (Test-Path -LiteralPath $file) { [IO.File]::Replace($tmp, $file, $null) } else { [IO.File]::Move($tmp, $file) }
+            if (Test-Path -LiteralPath $file) { [IO.File]::Replace($tmp, $file, $null, $true) } else { [IO.File]::Move($tmp, $file) }
             return
         } catch { Start-Sleep -Milliseconds 200 }
     }
-    try { [IO.File]::Copy($tmp, $file, $true) } finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+    try { [IO.File]::Copy($tmp, $file, $true) }
+    catch {
+        if ($_.Exception.InnerException -isnot [UnauthorizedAccessException]) { throw }
+        throw "Your account may not change Status\$(Split-Path $file -Leaf), probably because someone else made it. Everyone who uses the tool needs Modify rights on the whole Status folder, also on files made by others (see Troubleshooting in the README)."
+    } finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
 }
 
 function Update-ServerStatus {
@@ -226,7 +236,7 @@ function Get-AllServerStatus {
 function Get-BusyFile { param([string]$Root, [string]$Server) Join-Path $Root ("Status\{0}.busy" -f $Server.ToUpper()) }
 function Read-BusyInfo([string]$Root, [string]$Server) {
     $file = Get-BusyFile $Root $Server
-    try { if (Test-Path -LiteralPath $file) { [IO.File]::ReadAllText($file) | ConvertFrom-Json } } catch { }
+    try { if (Test-Path -LiteralPath $file) { Read-SharedText $file | ConvertFrom-Json } } catch { }
 }
 function Remove-BusyInfo([string]$Root, [string]$Server) { Remove-Item -LiteralPath (Get-BusyFile $Root $Server) -Force -ErrorAction SilentlyContinue }
 
@@ -240,11 +250,17 @@ function New-ServerLock {
         $true
     } catch { $false }
 }
-function Remove-ServerLock { param([string]$Root, [string]$Server) Remove-Item -LiteralPath (Get-LockFile $Root $Server) -Force -ErrorAction SilentlyContinue }
+function Remove-ServerLock {
+    param([string]$Root, [string]$Server)
+    $file = Get-LockFile $Root $Server
+    for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $file); $i++) {
+        try { Remove-Item -LiteralPath $file -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 200 }      # someone (or a virus scanner) has it open
+    }
+}
 function Test-ServerLock   { param([string]$Root, [string]$Server) Test-Path -LiteralPath (Get-LockFile $Root $Server) }
 function Get-LockOwner {
     param([string]$Root, [string]$Server)
-    try { (Get-Content -LiteralPath (Get-LockFile $Root $Server) -Raw).Trim() } catch { 'unknown' }
+    try { (Read-SharedText (Get-LockFile $Root $Server)).Trim() } catch { 'unknown' }
 }
 
 # The patches in one folder, in the order they are installed

@@ -249,6 +249,36 @@ function Test-MineBusy([string]$Server) {
     $script:Workers.ContainsKey($Server) -or @($script:Queue | Where-Object { $_.Server -eq $Server }).Count -gt 0
 }
 
+# A lock of my own that nothing belongs to any more, for example because this PC restarted during a run.
+# When in doubt the answer is no: then it has to be released with "Release stuck server".
+function Test-OrphanLock([string]$Server) {
+    if (Test-MineBusy $Server) { return $false }
+    if ((Get-LockOwner $Root $Server) -notmatch "^$([regex]::Escape($me)) (\S+)$") { return $false }
+    $since = [datetime]$Matches[1]
+    if (((Get-Date) - $since).TotalSeconds -lt 60) { return $false }
+    $s = Read-ServerStatus $Root $Server
+    if ($s -and $s.State -eq 'Queued' -and -not (Test-Stale $s)) { return $false }      # waiting in another window of mine
+    try { $running = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop) } catch { return $false }
+    # A worker starts after its lock was made, and never in session 0 (services). One that was started as
+    # administrator doesn't show its command line, so in that case we can't tell and keep the lock.
+    $running = @($running | Where-Object { $_.SessionId -ne 0 -and $_.CreationDate -ge $since })
+    -not @($running | Where-Object { -not $_.CommandLine -or $_.CommandLine -match "PatchWorker\.ps1.* -Server ""?$([regex]::Escape($Server))""?( |$)" }).Count
+}
+
+function Clear-OrphanLock([string]$Server) {
+    if (-not (Test-ServerLock $Root $Server) -or -not (Test-OrphanLock $Server)) { return }
+    $owner = Get-LockOwner $Root $Server
+    Remove-ServerLock $Root $Server
+    Write-PatchLog $Root $Server "Removed a lock that was left behind ($owner); no run belonged to it any more" 'WARN'
+}
+
+# "SRV01 (locked by ...)", with what to do when nobody seems to be working on it
+function Get-LockText([string]$Server) {
+    $s = Read-ServerStatus $Root $Server
+    $tip = if (-not $s -or $s.State -notin $ActiveStates -or (Test-Stale $s)) { '. Nobody seems to be working on it: if you are sure, select it and click Release stuck server' } else { '' }
+    "$Server (locked by $(Get-LockOwner $Root $Server))$tip"
+}
+
 function Format-Time([string]$Value) {
     if (-not $Value) { return '' }
     $t = [datetime]$Value
@@ -359,9 +389,9 @@ function Invoke-QueueStep {
         $s = Read-ServerStatus $Root $srv
         if ($s -and $s.State -in $ActiveStates -and $s.Owner -eq $me) {
             # The worker died without writing its final state
+            if ($w.Mode -in $LockModes) { Remove-ServerLock $Root $srv }
             Update-ServerStatus $Root $srv @{ State = 'Failed'; Step = "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))"; LastResult = 'FAILED: worker stopped' }
             Write-PatchLog $Root $srv "Worker stopped unexpectedly (exit code $($w.Process.ExitCode))" 'ERROR' -LogFile $w.LogFile
-            if ($w.Mode -in $LockModes) { Remove-ServerLock $Root $srv }
         }
     }
 
@@ -369,6 +399,7 @@ function Invoke-QueueStep {
 
     $max = 0
     if (-not [int]::TryParse($ui.txtMax.Text, [ref]$max) -or $max -lt 1) { $max = 1 }
+    $notStarted = @()
     # "Patch now" servers go first and don't wait for a free slot. They do count, so ordinary ones wait a bit longer.
     foreach ($item in @($script:Queue | Where-Object { $_.Priority }) + @($script:Queue | Where-Object { -not $_.Priority })) {
         $limit = if ($item.Mode -in $LockModes) { $max } else { [int]$cfg.DetectParallel }
@@ -376,11 +407,21 @@ function Invoke-QueueStep {
         $busy = @($script:Workers.Values | Where-Object { ($_.Mode -in $LockModes) -eq ($item.Mode -in $LockModes) }).Count
         if ($busy -ge $limit -and -not $item.Priority) { continue }
         $script:Queue.Remove($item)
-        if ($item.Mode -in $LockModes) {
-            Update-ServerStatus $Root $item.Server @{ State = 'Running'; Step = 'Starting'; Owner = $me; Heartbeat = (Get-Now) }
+        try {
+            if ($item.Mode -in $LockModes) {
+                Update-ServerStatus $Root $item.Server @{ State = 'Running'; Step = 'Starting'; Owner = $me; Heartbeat = (Get-Now) }
+            }
+            Start-Worker $item.Server $item.Mode $item.Reboot $item.LogFile ([bool]$item.RebootFirst)
+        } catch {
+            # Never leave a lock behind without a run that belongs to it
+            $why = $_.Exception.Message
+            if ($item.Mode -in $LockModes) { Remove-ServerLock $Root $item.Server }
+            try { Update-ServerStatus $Root $item.Server @{ State = 'Failed'; Step = "Could not be started: $why" } } catch { }
+            Write-PatchLog $Root $item.Server "Could not be started: $why" 'ERROR' -LogFile $item.LogFile
+            $notStarted += "$($item.Server): $why"
         }
-        Start-Worker $item.Server $item.Mode $item.Reboot $item.LogFile ([bool]$item.RebootFirst)
     }
+    if ($notStarted) { Show-Message ("Not started:`n" + ($notStarted -join "`n")) 'OK' 'Error' | Out-Null }
 
     # Keep queued servers "alive" so others don't see them as stale
     if (((Get-Date) - $script:LastQueueHeartbeat).TotalSeconds -ge 60) {
@@ -555,7 +596,8 @@ function Add-Servers([string[]]$Text) {
 # Queues a background check: Detect (WinRM check + OS) or EnableWinRM. Returns a reason when skipped.
 function Request-Detect([string]$Server, [string]$Mode = 'Detect') {
     if (Test-MineBusy $Server) { return "$Server (already busy in your tool)" }
-    if (Test-ServerLock $Root $Server) { return "$Server (being patched by $(Get-LockOwner $Root $Server))" }
+    Clear-OrphanLock $Server
+    if (Test-ServerLock $Root $Server) { return (Get-LockText $Server) }
     if ($Mode -eq 'EnableWinRM') { $state = 'Enabling'; $step = 'Waiting to enable WinRM' }
     else { $state = 'Detecting'; $step = 'Waiting for WinRM check and OS detection' }
     Update-ServerStatus $Root $Server @{ State = $state; Step = $step; Owner = $me; Heartbeat = (Get-Now) }
@@ -664,12 +706,15 @@ function Request-Patch([bool]$Now) {
         if (Test-MineBusy $srv) { $skipped += "$srv (already busy in your tool)"; continue }
         if ($s -and $s.State -eq 'NotSupported') { $skipped += "$srv (OS not supported)"; continue }
         if ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State): $($s.Step)) - use Detect OS to check again, or right-click for other credentials"; continue }
-        if (-not (New-ServerLock $Root $srv)) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
-        $before = if ($s -and $s.State -notin $ActiveStates) { [string]$s.State } else { '' }
-        Update-ServerStatus $Root $srv @{ State = 'Queued'; StateBefore = $before; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
-        $runLog = New-RunLogFile $Root $srv          # this run's own log file; the worker continues in it
-        Write-PatchLog $Root $srv "$(if ($Now) { 'Patch now requested' } else { 'Queued for patching' }) by $me (reboot: $reboot)" -LogFile $runLog
-        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot; LogFile = $runLog; Priority = $Now })
+        Clear-OrphanLock $srv
+        if (-not (New-ServerLock $Root $srv)) { $skipped += (Get-LockText $srv); continue }
+        try {
+            $before = if ($s -and $s.State -notin $ActiveStates) { [string]$s.State } else { '' }
+            Update-ServerStatus $Root $srv @{ State = 'Queued'; StateBefore = $before; Step = 'Waiting for a free slot'; Owner = $me; Heartbeat = (Get-Now) }
+            $runLog = New-RunLogFile $Root $srv          # this run's own log file; the worker continues in it
+            Write-PatchLog $Root $srv "$(if ($Now) { 'Patch now requested' } else { 'Queued for patching' }) by $me (reboot: $reboot)" -LogFile $runLog
+            [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; Mode = 'Patch'; Reboot = $reboot; LogFile = $runLog; Priority = $Now })
+        } catch { Remove-ServerLock $Root $srv; $skipped += "$srv - $($_.Exception.Message)" }      # nothing was queued, so no lock either
     }
     Invoke-QueueStep; Update-Grid
     if ($skipped) { Show-Message ("Not queued:`n" + ($skipped -join "`n")) 'OK' 'Warning' | Out-Null }
@@ -729,6 +774,7 @@ $ui.btnUnlock.Add_Click({ Invoke-Safe {
 $ui.btnRemove.Add_Click({ Invoke-Safe {
     $sel = Get-SelectedServers
     if (-not $sel) { Show-Message 'Select the servers to remove from the list.' | Out-Null; return }
+    foreach ($srv in $sel) { Clear-OrphanLock $srv }
     $targets = @($sel | Where-Object { -not (Test-MineBusy $_) -and -not (Test-ServerLock $Root $_) -and ($script:StatusCache[$_].State -notin $ActiveStates) })
     $busy = @($sel | Where-Object { $_ -notin $targets })
     if ($targets) {
@@ -787,12 +833,13 @@ function Request-Reboot([bool]$Retry) {
     $never = Get-ProtectedServers $Root (Get-ToolConfig $Root)
     $targets = @(); $skipped = @(); $folders = [ordered]@{}
     foreach ($srv in @(Get-SelectedServers)) {
+        Clear-OrphanLock $srv
         $s = Read-ServerStatus $Root $srv
         $why = [string]$never[(Get-ShortName $srv)]
         if (-not $why -and $s) { $why = [string]$s.NeverReboot }
         if ($why) { $skipped += "$srv (never rebooted by the tool: $why)" }
         elseif (Test-MineBusy $srv) { $skipped += "$srv (busy in your tool)" }
-        elseif (Test-ServerLock $Root $srv) { $skipped += "$srv (locked by $(Get-LockOwner $Root $srv))" }
+        elseif (Test-ServerLock $Root $srv) { $skipped += (Get-LockText $srv) }
         elseif ($s -and $s.State -in $NoRemotingStates) { $skipped += "$srv ($($s.State) - use Detect OS to check again)" }
         elseif ($Retry -and -not ($s -and $s.PatchFolder)) { $skipped += "$srv (OS not supported or not detected yet)" }
         elseif ($Retry -and -not @(Get-PatchSet $Root $s.PatchFolder).Count) { $skipped += "$srv (no patches in Patches\$($s.PatchFolder) or Patches\$GenericFolder)" }
@@ -811,14 +858,16 @@ function Request-Reboot([bool]$Retry) {
     if ([string]$answer -ne 'Yes') { return }
     $failed = @()
     foreach ($srv in $targets) {
-        if (-not (New-ServerLock $Root $srv)) { $failed += "$srv (locked by $(Get-LockOwner $Root $srv))"; continue }
-        $s = Read-ServerStatus $Root $srv
-        $before = if ($s -and $s.State -notin $ActiveStates) { [string]$s.State } else { 'Ready' }
-        Update-ServerStatus $Root $srv @{ State = 'Queued'; StateBefore = $before; Step = 'Waiting to reboot'; Owner = $me; Heartbeat = (Get-Now) }
-        $runLog = New-RunLogFile $Root $srv
-        Write-PatchLog $Root $srv "$(if ($Retry) { 'Reboot and retry' } else { 'Reboot' }) requested by $me" -LogFile $runLog
-        [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; LogFile = $runLog; StateBefore = $before; RebootFirst = $Retry
-                                                             Mode = $(if ($Retry) { 'Patch' } else { 'Reboot' }); Reboot = $(if ($Retry) { $reboot } else { 'Never' }) })
+        if (-not (New-ServerLock $Root $srv)) { $failed += (Get-LockText $srv); continue }
+        try {
+            $s = Read-ServerStatus $Root $srv
+            $before = if ($s -and $s.State -notin $ActiveStates) { [string]$s.State } else { 'Ready' }
+            Update-ServerStatus $Root $srv @{ State = 'Queued'; StateBefore = $before; Step = 'Waiting to reboot'; Owner = $me; Heartbeat = (Get-Now) }
+            $runLog = New-RunLogFile $Root $srv
+            Write-PatchLog $Root $srv "$(if ($Retry) { 'Reboot and retry' } else { 'Reboot' }) requested by $me" -LogFile $runLog
+            [void]$script:Queue.Add([pscustomobject]@{ Server = $srv; LogFile = $runLog; StateBefore = $before; RebootFirst = $Retry
+                                                                 Mode = $(if ($Retry) { 'Patch' } else { 'Reboot' }); Reboot = $(if ($Retry) { $reboot } else { 'Never' }) })
+        } catch { Remove-ServerLock $Root $srv; $failed += "$srv - $($_.Exception.Message)" }
     }
     Invoke-QueueStep; Update-Grid
     if ($failed) { Show-Message ("Not rebooted:`n" + ($failed -join "`n")) 'OK' 'Warning' | Out-Null }

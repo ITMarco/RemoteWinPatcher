@@ -761,7 +761,10 @@ catch {
 }
 finally {
     if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue }
-    if ($ownLock) { Remove-ServerLock $Root $Server }
+    if ($ownLock) {
+        Remove-ServerLock $Root $Server
+        if (Test-ServerLock $Root $Server) { Write-Log "Could not remove Status\$Server.lock. Use Release stuck server before the next run." 'WARN' }
+    }
     Write-Log "=== $Mode ended ==="
 }
 exit $(if ($exitCode) { $exitCode } else { 0 })

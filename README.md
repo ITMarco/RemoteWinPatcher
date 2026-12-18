@@ -1,5 +1,7 @@
 # RemoteWinPatcher
 
+**Developed by M. Gombert and reviewed by R. Bouhuis, for the University of Twente.**
+
 A Windows tool for patching Windows Server 2019, 2022 and 2025 remotely.
 It works out each server's OS and installs the patches that belong to that OS. It can reboot the server and checks the result afterwards.
 Several admins can use it at the same time and they all see the same live status.
@@ -484,7 +486,9 @@ Writes go to a temporary file first, which is then swapped in with `File.Replace
 ### Locks and working together
 
 - `Status\<SERVER>.lock` holds `DOMAIN\user@PC <time>`. It's created with `FileMode.CreateNew`, which is atomic on SMB: if two admins click at the same moment, only one gets it.
-- The lock exists from **queued** until the worker ends, and is removed in a `finally` block, also on errors.
+- The lock exists from **queued** until the worker ends, and is removed in a `finally` block, also on errors. If a run can't be queued or started, the window removes the lock again.
+- A lock of **your own** that was left behind, for example because your PC restarted during a run, is cleared when you patch, reboot, check or remove that server. The tool only does that when the lock is over a minute old, no worker for that server is running on your PC, and it isn't waiting in another window of yours. The history log mentions it.
+- A lock of **someone else** is never cleared automatically. Use **Release stuck server**.
 - A detection or Enable WinRM never takes the lock. While a server is locked, it won't change that server's State, Step or Owner.
 - If a worker process ends without writing a final state (for example it was killed), the window that started it marks the server **Failed** and removes the lock.
 - **Release stuck server** only works on a server that is **Stale** (an active state with a heartbeat older than `StaleMinutes`), or that still has a lock file while nothing is active. A server that is active with a fresh heartbeat, or that runs in your own window, can't be released.
@@ -523,7 +527,7 @@ The command is sent Base64-encoded, so no quoting problems.
 | Who | Needs |
 |---|---|
 | Admin account | local admin on the servers (a domain account, so Kerberos works) |
-| Admins | read/write on the share: `Status`, `Logs`, `config.json` |
+| Admins | Modify on the share: `Status`, `Logs`, `config.json`, **also on files made by another admin** |
 | Admins who manage patches | write on `Patches` |
 
 ### Security notes
@@ -613,6 +617,8 @@ gh release create v<version> .\dist\RemoteWinPatcher-<version>.zip --title "Remo
 | Failed with exit code 0x80240017 | NotApplicable: wrong patch for this OS, or it's superseded. For Server 2025, check that the checkpoint update comes first (name order). |
 | **NotVisible** | Run `DISM /Online /Get-Packages` or check *Installed updates* on the server. Check that the right patch is in the right folder. |
 | **Stale** | The PC running the worker was shut down or lost the share. Check the server, use **Release stuck server**, and run it again. |
+| "Your account may not change Status\\..." | Someone else made that file, and the rights on the share don't let you change it. Give all admins Modify on the folder, including existing files: `icacls \\fs01\patching\Status /grant "DOMAIN\PatchAdmins:(OI)(CI)M" /T`. Do the same for `Logs`. The share permission must allow Change too. |
+| "locked by ..." but nobody is working on it | Ask that person first. Then select the server and click **Release stuck server**. |
 | `10-...` installed before `2-...` | Name order is text order: use `01-`, `02-` ... |
 
 ## Legacy script
