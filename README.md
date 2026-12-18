@@ -8,6 +8,10 @@ Several admins can use it at the same time and they all see the same live status
 
 Built with PowerShell and WPF, so there's nothing to install on the servers or on the admin PCs.
 
+![The RemoteWinPatcher window, with the server list, the log of the selected server and the patch library](images/RemoteWinPatcher.png)
+
+*The window with example data: the servers, accounts, patches and results are made up.*
+
 **Contents:** [Download](#download) · [Setting it up](#setting-it-up) · [Silent switches and parameter files](#silent-switches-and-parameter-files) · [Using it](#using-it) · [Logs](#logs) · [Several admins at once](#several-admins-at-once) · [Settings](#settings-configjson) · [Requirements](#requirements) · [Technical documentation](#technical-documentation) · [Troubleshooting](#troubleshooting) · [Legacy script](#legacy-script)
 
 ## Download
@@ -277,6 +281,7 @@ The technical details are under [Locks and working together](#locks-and-working-
 | `PatchTool.ps1` | The window: the server list, the queue, starting the workers, the log and library panels, and the buttons. Parameter: `-Root <data folder>` (default: the script's own folder). |
 | `PatchWorker.ps1` | The work for one server: WinRM check, OS detection, enabling WinRM, patching, reboot and verification. Can also be run by hand (see below). |
 | `PatchCommon.ps1` | Shared functions: the version number (`$ToolVersion`), the OS map, config, status/lock/log files, patch sets, parameter files, switches, installer detection, exit codes, and the SYSTEM wrapper script. |
+| `images\` | The screenshot in this README. |
 | `build-release.ps1` | Builds `dist\RemoteWinPatcher-<version>.zip`. |
 | `legacy\Invoke-RemotePatch.ps1` | The 0.1 single script (no window). |
 
@@ -567,7 +572,7 @@ Exit code: 0 = finished (also for NotSupported/Unreachable during detection), 1 
 
 1. Set `$ToolVersion` in `PatchCommon.ps1`, and add the changes to `CHANGELOG.md`.
 2. Run `.\build-release.ps1`. It creates `dist\RemoteWinPatcher-<version>.zip` with:
-   - the tool files, README, CHANGELOG and `legacy\`,
+   - the tool files, README, CHANGELOG, `images\` and `legacy\`,
    - `Patches\2019|2022|2025|Generic\` with an `exampleparams.json` and a placeholder text.
    - The paths inside the zip use `/`, so any unzip tool works.
 3. Commit, tag and publish:

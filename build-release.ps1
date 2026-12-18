@@ -15,6 +15,7 @@ Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path (Join-Path $stage 'legacy') -Force | Out-Null
 
 Copy-Item -Path (Join-Path $here '*') -Include 'Start-PatchTool.cmd', 'PatchTool.ps1', 'PatchWorker.ps1', 'PatchCommon.ps1', 'README.md', 'CHANGELOG.md' -Destination $stage
+Copy-Item -Path (Join-Path $here 'images') -Destination $stage -Recurse       # the README shows these
 Copy-Item -Path (Join-Path $here 'legacy\Invoke-RemotePatch.ps1') -Destination (Join-Path $stage 'legacy')
 . (Join-Path $here 'PatchCommon.ps1')
 foreach ($os in '2019', '2022', '2025') {
